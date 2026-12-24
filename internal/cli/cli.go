@@ -186,9 +186,8 @@ func (p *program) app(args []string) *config.App {
 	service := root.Sub("service")
 	service.Describe("run the daemon as a service of this user", "")
 	p.command(service, "install", p.installService, config.ClientSpec{
-		Short:  "install the service or update it, and start it now and at every login",
-		Params: installParams{Claude: "claude", Timeout: defaultTimeout, Interval: defaultInterval},
-		Items:  items("home", "claude", "timeout", "interval", "json"),
+		Short:  "install the service and start it now and at every login, or update it and keep the options not given",
+		Params: installParams{}, Items: items("home", "claude", "timeout", "interval", "json"),
 	})
 	p.command(service, "start", p.startService, config.ClientSpec{
 		Short: "start the installed service", Params: serviceParams{}, Items: items("home", "json"),

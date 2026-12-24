@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +31,8 @@ func (p *program) installService(ctx context.Context, in config.Invocation) erro
 		return err
 	}
 	p.json = params.JSON
+	installed := service.Installed()
+	p.keepOptions(&params)
 	if params.Interval < minInterval {
 		return errInterval
 	}
@@ -43,12 +48,23 @@ func (p *program) installService(ctx context.Context, in config.Invocation) erro
 	if err != nil {
 		return err
 	}
-	if service.Installed() {
+	enabled, err := service.Enabled(ctx)
+	if err != nil {
+		return err
+	}
+	running, err := service.Running(ctx)
+	if err != nil {
+		return err
+	}
+	if running {
 		if err := service.Stop(ctx); err != nil {
 			return err
 		}
 	}
 	if h.DaemonRunning() {
+		if running {
+			return errors.Join(errOtherDaemon, service.Start(ctx))
+		}
 		return errOtherDaemon
 	}
 	command := []string{
@@ -66,13 +82,71 @@ func (p *program) installService(ctx context.Context, in config.Invocation) erro
 	}); err != nil {
 		return fmt.Errorf("the service could not be installed: %w", err)
 	}
+	if installed && !enabled {
+		if err := service.SetEnabled(ctx, false); err != nil {
+			return err
+		}
+		p.note("note: the service is still disabled, so it does not start at login; run baton service enable to change that")
+	}
 	if err := awaitDaemon(ctx, h); err != nil {
 		return err
 	}
 	if runtime.GOOS == "linux" {
 		p.note("note: the service ends when you log out; run loginctl enable-linger to keep it")
 	}
-	return p.printService("Installed and started the service: %s\n", serviceState{Installed: true, Enabled: true, Running: true})
+	return p.printService("Installed and started the service: %s\n", serviceState{Installed: true, Enabled: !installed || enabled, Running: true})
+}
+
+// keepOptions fills in the options that were not given, from the installed
+// service where there is one.
+func (p *program) keepOptions(params *installParams) {
+	old := installedOptions()
+	var kept []string
+	keep := func(name string) string {
+		if old[name] != "" {
+			kept = append(kept, "--"+name+" "+strconv.Quote(old[name]))
+		}
+		return old[name]
+	}
+	if params.Home == "" {
+		params.Home = keep("home")
+	}
+	if params.Claude == "" {
+		params.Claude = "claude"
+		// A program that is gone is looked for again.
+		if _, err := exec.LookPath(old["claude"]); err == nil {
+			params.Claude = keep("claude")
+		}
+	}
+	duration := func(value *time.Duration, name string, usual time.Duration) {
+		if *value != 0 {
+			return
+		}
+		*value = usual
+		if parsed, err := time.ParseDuration(old[name]); err == nil {
+			*value = parsed
+			keep(name)
+		}
+	}
+	duration(&params.Interval, "interval", defaultInterval)
+	duration(&params.Timeout, "timeout", defaultTimeout)
+	if len(kept) > 0 {
+		p.note("note: kept from the installed service: %s", strings.Join(kept, " "))
+	}
+}
+
+// installedOptions are the options of the installed daemon by name. It is empty
+// when there is no service or its definition was not written by baton.
+func installedOptions() map[string]string {
+	command, err := service.Command()
+	if err != nil || len(command) < 2 {
+		return nil
+	}
+	options := map[string]string{}
+	for i := 2; i+1 < len(command); i += 2 {
+		options[strings.TrimPrefix(command[i], "--")] = command[i+1]
+	}
+	return options
 }
 
 func serviceLog(h assembly.Home) string { return filepath.Join(string(h), "daemon.log") }
@@ -206,13 +280,15 @@ func (p *program) serviceStatus(ctx context.Context, in config.Invocation) error
 	return p.printService(format, state)
 }
 
+// serviceHome is the data directory of the installed service, whatever the
+// command line says, because the service keeps to its own.
 func (p *program) serviceHome(in config.Invocation) (assembly.Home, error) {
 	var params serviceParams
 	if err := in.Decode(&params); err != nil {
 		return "", err
 	}
 	p.json = params.JSON
-	return assembly.Open(params.Home)
+	return assembly.Open(cmp.Or(installedOptions()["home"], params.Home))
 }
 
 func (p *program) noteStillSwitched(h assembly.Home) {

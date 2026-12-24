@@ -578,7 +578,7 @@ disable) touch "$state/disabled";;
 print-disabled) [ ! -f "$state/no-domain" ] || exit 112; if [ -f "$state/disabled" ]; then printf '\t\t"com.wangzw.baton" => disabled\n'; fi;;
 bootstrap)
 	[ ! -f "$state/disabled" ] || exit 5
-	sed -n '/<array>/,/<.array>/s/.*<string>\(.*\)<.string>.*/\1/p' "$3" | sed 's/&#34;/"/g; s/&#39;/'"'"'/g; s/&amp;/\&/g' > "$state/arguments"
+	sed -n '/<array>/,/<.array>/s/.*<string>\(.*\)<.string>.*/\1/p' "$3" | sed 's/&#34;/"/g; s/&lt;/</g; s/&gt;/>/g; s/&#39;/'"'"'/g; s/&amp;/\&/g' > "$state/arguments"
 	set --
 	while IFS= read -r line; do set -- "$@" "$line"; done < "$state/arguments"
 	start "$@";;
@@ -742,7 +742,7 @@ func TestServiceEnableAndDisable(t *testing.T) {
 	}
 	f.must("", "service", "disable")
 	f.must("", "service", "install")
-	status(true, true)
+	status(false, true)
 	f.must("", "service", "uninstall")
 	status(false, false)
 }
@@ -1096,4 +1096,60 @@ func TestSetTokenTellsThatSwitchingIsOff(t *testing.T) {
 		t.Errorf("set-token does not tell that switching is off: %s", got.stderr)
 	}
 	f.uses("own@x.test")
+}
+
+func TestUpdatingTheServiceKeepsItsOptions(t *testing.T) {
+	f := newFixture(t)
+	f.serviceManager()
+	other := filepath.Join(filepath.Dir(f.home), `other "home" $1 %n & <x> \ y`)
+	t.Setenv("BATON_HOME", "")
+	f.must("", "service", "install", "--home", other, "--interval", "30m", "--timeout", "5m")
+	path, err := service.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() string {
+		t.Helper()
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(content)
+	}
+	before := read()
+	// The commands act on the data directory of the service.
+	f.must("", "service", "stop")
+	f.must("", "service", "start")
+	f.must("", "service", "status")
+	if got := f.must("", "service", "install"); read() != before || !strings.Contains(got.stderr, "30m0s") {
+		t.Errorf("options were lost: %s\nbefore %s\nafter %s", got.stderr, before, read())
+	}
+	f.must("", "service", "install", "--interval", "10m")
+	if after := read(); after != strings.Replace(before, "30m0s", "10m0s", 1) {
+		t.Errorf("before %s\nafter %s", before, after)
+	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".baton")); !os.IsNotExist(err) {
+		t.Errorf("the usual data directory was used: %v", err)
+	}
+	f.must("", "service", "uninstall")
+}
+
+func TestARefusedInstallationKeepsTheService(t *testing.T) {
+	f := newFixture(t)
+	f.serviceManager()
+	f.must("", "service", "install")
+	f.must("", "service", "stop")
+	lock, err := filelock.Try(filepath.Join(f.home, "daemon.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	// The service manager keeps trying to run the daemon.
+	if err := service.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.refused("already running outside the service", "", "service", "install")
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.claude), "pid")); err != nil {
+		t.Errorf("the service was stopped: %v", err)
+	}
 }

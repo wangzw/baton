@@ -346,3 +346,55 @@ func systemdUnit(d Definition) []byte {
 	b.WriteString("Restart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n")
 	return b.Bytes()
 }
+
+// Command is what the installed service runs, as Install was given it.
+func Command() ([]string, error) {
+	path, err := Path()
+	if err != nil {
+		return nil, err
+	}
+	content, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNotInstalled
+	}
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "darwin" {
+		return plistCommand(content)
+	}
+	return systemdCommand(content), nil
+}
+
+func plistCommand(content []byte) ([]string, error) {
+	var list struct {
+		// Only the program arguments are an array.
+		Command []string `xml:"dict>array>string"`
+	}
+	err := xml.Unmarshal(content, &list)
+	return list.Command, err
+}
+
+func systemdCommand(content []byte) []string {
+	_, rest, _ := strings.Cut(string(content), "\nExecStart=")
+	line, _, _ := strings.Cut(rest, "\n")
+	line = strings.NewReplacer("%%", "%", "$$", "$").Replace(line)
+	var command []string
+	var argument strings.Builder
+	quoted := false
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case c == '"':
+			if quoted = !quoted; !quoted {
+				command = append(command, argument.String())
+				argument.Reset()
+			}
+		case quoted && c == '\\' && i+1 < len(line):
+			i++
+			argument.WriteByte(line[i])
+		case quoted:
+			argument.WriteByte(c)
+		}
+	}
+	return command
+}
