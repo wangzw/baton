@@ -124,7 +124,7 @@ func (r Runner) Query(ctx context.Context, dir, token string, shared bool) (Resu
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	out := parse(&stdout.Buffer)
+	out := parse(&stdout.kept)
 	if out.result.FiveHour != nil || out.result.SevenDay != nil {
 		return out.result, nil
 	}
@@ -235,14 +235,20 @@ func clean(text, token string) string {
 
 // limitedBuffer keeps the first limit bytes and discards the rest, so that the
 // writer never blocks.
+//
+// The buffer is not embedded, because io.Copy would use its ReadFrom and pass by
+// the limit.
 type limitedBuffer struct {
-	bytes.Buffer
+	kept  bytes.Buffer
 	limit int
 }
 
+func (b *limitedBuffer) Len() int       { return b.kept.Len() }
+func (b *limitedBuffer) String() string { return b.kept.String() }
+
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if room := b.limit - b.Len(); room > 0 {
-		b.Buffer.Write(p[:min(room, len(p))])
+		b.kept.Write(p[:min(room, len(p))])
 	}
 	return len(p), nil
 }

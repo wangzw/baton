@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -126,5 +127,14 @@ func TestASharedQueryKeepsItsOwnSettings(t *testing.T) {
 `+say(windows))
 	if _, err := r.Query(context.Background(), dir, "", true); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestOutputIsLimitedFromAProcess(t *testing.T) {
+	buffer := &limitedBuffer{limit: 1000}
+	cmd := exec.Command("head", "-c", "5000000", "/dev/zero")
+	cmd.Stdout = buffer
+	if err := cmd.Run(); err != nil || buffer.Len() != 1000 {
+		t.Errorf("kept %d bytes, %v", buffer.Len(), err)
 	}
 }
