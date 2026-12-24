@@ -160,3 +160,7 @@ The service runs the `baton` that installed it, from where that file is. Install
 ## Development
 
 `make check` runs the checks that CI runs on Linux and macOS, each on x86-64 and arm64. Pushing a tag such as `v0.1.0` runs them again, builds the program for the four platforms and publishes a GitHub release.
+
+## License
+
+[MIT](LICENSE)
