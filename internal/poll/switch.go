@@ -18,7 +18,6 @@ import (
 	"github.com/wangzw/baton/internal/account"
 	"github.com/wangzw/baton/internal/credential"
 	"github.com/wangzw/baton/internal/filelock"
-	"github.com/wangzw/baton/internal/quota"
 )
 
 const (
@@ -42,6 +41,7 @@ var (
 	ErrNoAccount  = errors.New("no signed-in account has quota left")
 	ErrNotEnabled = errors.New("switching is off; turn it on with baton enable")
 	errRenewing   = errors.New("the sign-in in use is being renewed; try again in a few minutes")
+	errUnusable   = errors.New("the account has no usable sign-in; sign in again with baton login")
 	errForeign    = errors.New("the default sign-in of Claude Code was changed outside baton; run baton enable to go on with it as the original, or baton disable")
 )
 
@@ -50,6 +50,30 @@ var (
 type SignIns interface {
 	Read(ctx context.Context, dir string) (credential.SignIn, error)
 	Write(ctx context.Context, dir string, signIn credential.SignIn) error
+	// Lock keeps Claude Code from changing the default sign-in until release.
+	Lock(ctx context.Context) (release func(), err error)
+}
+
+// busyError names an account that a query keeps from being put in use.
+type busyError struct{ account account.Account }
+
+func (e busyError) Error() string { return fmt.Sprintf("account %q is being queried", e.account.Name) }
+
+// whenFree repeats action until the account it puts in use is not being queried.
+// The wait is outside action, because a query takes the switch lock second.
+func (p *Poller) whenFree(ctx context.Context, action func() error) error {
+	for {
+		err := action()
+		var busy busyError
+		if !errors.As(err, &busy) {
+			return err
+		}
+		lock, _, err := p.Lock(ctx, busy.account)
+		if err != nil {
+			return err
+		}
+		lock.Release()
+	}
 }
 
 // state says whose sign-in the default one is. A sign-in is kept in one place
@@ -185,27 +209,43 @@ func (p *Poller) settle(ctx context.Context) (*state, error) {
 	return nil, errForeign
 }
 
-// change puts the sign-in of the account in directory to in use and stores the
-// one used so far in its own place. An empty directory is the original sign-in.
-// The state that results belongs to group.
-func (p *Poller) change(ctx context.Context, s *state, to, group string) (*state, error) {
+// change puts the sign-in of the account to in use and stores the one used so far
+// in its own place. The zero account is the original sign-in. It fails with a
+// busyError while to is being queried.
+func (p *Poller) change(ctx context.Context, s *state, to account.Account) (*state, error) {
+	if to.Dir != "" {
+		// A query reads the sign-in from the place it is about to leave.
+		lock, err := p.tryLock(to)
+		if errors.Is(err, filelock.ErrHeld) {
+			return s, busyError{to}
+		}
+		if err != nil {
+			return s, err
+		}
+		defer lock.Release()
+	}
+	release, err := p.SignIns.Lock(ctx)
+	if err != nil {
+		return s, err
+	}
+	defer release()
 	current, err := p.shared(ctx, s)
 	if err != nil {
 		return s, err
 	}
-	next, err := p.SignIns.Read(ctx, p.place(to))
+	next, err := p.SignIns.Read(ctx, p.place(to.Dir))
 	if err != nil {
 		return s, err
 	}
-	if (next == nil || next.Dead()) && to != "" {
-		return s, errors.New("the account has no usable sign-in; sign in again with baton login")
+	if (next == nil || next.Dead()) && to.Dir != "" {
+		return s, errUnusable
 	}
 	if current != nil {
 		if err := p.SignIns.Write(ctx, p.place(s.Active), current); err != nil {
 			return s, err
 		}
 	}
-	s.Changing, s.Next, s.NextGroup, s.NextLogin = true, to, group, next.LoginExpiresAt()
+	s.Changing, s.Next, s.NextGroup, s.NextLogin = true, to.Dir, to.Settings.Group, next.LoginExpiresAt()
 	if err := p.save(s); err != nil {
 		return s, err
 	}
@@ -405,6 +445,11 @@ func (p *Poller) Disable(ctx context.Context) error {
 // abandon turns switching off after the default sign-in was changed outside
 // baton. A new sign-in stays; after a sign-out the original one returns.
 func (p *Poller) abandon(ctx context.Context) error {
+	release, err := p.SignIns.Lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	current, err := p.SignIns.Read(ctx, "")
 	if err != nil {
 		return err
@@ -447,6 +492,13 @@ func startGroup(accounts []account.Account, named string) (string, error) {
 // Enable keeps the default sign-in as the original and puts the best account of
 // group in use. The group may be empty when there is only one.
 func (p *Poller) Enable(ctx context.Context, group string) error {
+	return p.whenFree(ctx, func() error { return p.enable(ctx, &group) })
+}
+
+// enable sets named to the group it finds, for when it has to be repeated: the
+// record of the group may be gone by then.
+func (p *Poller) enable(ctx context.Context, named *string) error {
+	group := *named
 	lock, err := p.lockSwitch(ctx)
 	if err != nil {
 		return err
@@ -480,6 +532,7 @@ func (p *Poller) Enable(ctx context.Context, group string) error {
 		return noAccount(group)
 	}
 	if err != nil {
+		*named = group
 		if err := p.abandon(ctx); err != nil {
 			return err
 		}
@@ -491,7 +544,7 @@ func (p *Poller) Enable(ctx context.Context, group string) error {
 	if left := current.AccessExpiresAt().Sub(p.Clock.Now()); current != nil && left > 0 && left < renewalMargin {
 		return errRenewing
 	}
-	_, err = p.change(ctx, &state{Login: current.LoginExpiresAt()}, target.Dir, group)
+	_, err = p.change(ctx, &state{Login: current.LoginExpiresAt()}, target)
 	return err
 }
 
@@ -499,6 +552,10 @@ func (p *Poller) Enable(ctx context.Context, group string) error {
 // because the account signed in again. An empty to means that the account takes
 // no part any more. The sign-in of from is in its own directory after.
 func (p *Poller) Moved(ctx context.Context, from account.Account, to string) error {
+	return p.whenFree(ctx, func() error { return p.move(ctx, from, to) })
+}
+
+func (p *Poller) move(ctx context.Context, from account.Account, to string) error {
 	lock, err := p.lockSwitch(ctx)
 	if err != nil {
 		return err
@@ -508,18 +565,27 @@ func (p *Poller) Moved(ctx context.Context, from account.Account, to string) err
 	if err != nil || s == nil || s.Active != from.Dir {
 		return err
 	}
-	pinned := s.Pinned && to != ""
+	accounts, err := p.Store.List(ctx)
+	if err != nil {
+		return err
+	}
 	if to == "" {
-		accounts, err := p.Store.List(ctx)
-		if err != nil {
-			return err
-		}
-		// Without another account of the group the original sign-in returns.
-		if target, ok := best(accounts, from.Settings.Group, p.Clock.Now()); ok && target.Dir != from.Dir {
-			to = target.Dir
+		for {
+			accounts = slices.DeleteFunc(accounts, func(a account.Account) bool { return a.Dir == from.Dir })
+			// Without another account of the group the original sign-in returns.
+			target, _ := best(accounts, from.Settings.Group, p.Clock.Now())
+			if _, err = p.change(ctx, s, target); !errors.Is(err, errUnusable) {
+				return err
+			}
+			from.Dir = target.Dir
 		}
 	}
-	if s, err = p.change(ctx, s, to, from.Settings.Group); err == nil && s != nil && pinned {
+	pinned := s.Pinned
+	i := slices.IndexFunc(accounts, func(a account.Account) bool { return a.Dir == to })
+	if i < 0 {
+		return account.ErrNotFound
+	}
+	if s, err = p.change(ctx, s, accounts[i]); err == nil && s != nil && pinned {
 		s.Pinned = true
 		err = p.save(s)
 	}
@@ -573,25 +639,35 @@ func (p *Poller) lockSwitch(ctx context.Context) (*filelock.Lock, error) {
 
 // update changes to the account that choose returns. It does not while a
 // session may be renewing the sign-in in use: the renewal would then overwrite
-// the next account's.
+// the next account's. A token that has expired and cannot be renewed, as without
+// a network, does not hold the account.
 func (p *Poller) update(ctx context.Context, choose func(*state, []account.Account) (dir string, pin bool, err error)) error {
-	for attempt := 0; ; attempt++ {
-		renewing, err := p.tryUpdate(ctx, choose)
-		if err != nil || renewing == nil {
+	var renewing *account.Account
+	try := func(force bool) error {
+		return p.whenFree(ctx, func() (err error) {
+			renewing, err = p.tryUpdate(ctx, choose, force)
 			return err
-		}
-		if attempt > 0 {
-			return errRenewing
-		}
-		// A query renews the sign-in when it is time to. It takes the account's
-		// lock before the switch lock, so the switch lock is free here.
-		if err := p.Refresh(ctx, *renewing); err != nil && !errors.Is(err, quota.ErrLoginRequired) {
-			return err
-		}
+		})
 	}
+	if err := try(false); err != nil || renewing == nil {
+		return err
+	}
+	// A query renews the sign-in when it is time to. It takes the account's lock
+	// before the switch lock, so the switch lock is free here.
+	refreshErr := p.Refresh(ctx, *renewing)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := try(refreshErr != nil); err != nil || renewing == nil {
+		return err
+	}
+	if refreshErr != nil {
+		return refreshErr
+	}
+	return errRenewing
 }
 
-func (p *Poller) tryUpdate(ctx context.Context, choose func(*state, []account.Account) (string, bool, error)) (renewing *account.Account, err error) {
+func (p *Poller) tryUpdate(ctx context.Context, choose func(*state, []account.Account) (string, bool, error), force bool) (renewing *account.Account, err error) {
 	lock, err := p.lockSwitch(ctx)
 	if err != nil {
 		return nil, err
@@ -614,20 +690,20 @@ func (p *Poller) tryUpdate(ctx context.Context, choose func(*state, []account.Ac
 		if err != nil {
 			return nil, err
 		}
-		if current.AccessExpiresAt().Sub(p.Clock.Now()) < renewalMargin {
+		if left := current.AccessExpiresAt().Sub(p.Clock.Now()); left < renewalMargin && (left > 0 || !force) {
 			for _, a := range accounts {
 				if a.Dir == s.Active && a.Status != account.StatusLoginRequired {
 					return &a, nil
 				}
 			}
 		}
-		group := ""
-		for _, a := range accounts {
-			if a.Dir == dir {
-				group = a.Settings.Group
-			}
+		var target account.Account
+		if i := slices.IndexFunc(accounts, func(a account.Account) bool { return a.Dir == dir }); i >= 0 {
+			target = accounts[i]
+		} else if dir != "" {
+			return nil, account.ErrNotFound
 		}
-		if s, err = p.change(ctx, s, dir, group); err != nil || s == nil {
+		if s, err = p.change(ctx, s, target); err != nil || s == nil {
 			return nil, err
 		}
 	}

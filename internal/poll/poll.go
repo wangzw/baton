@@ -4,6 +4,7 @@ package poll
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -61,6 +62,14 @@ func (p *Poller) Lock(ctx context.Context, a account.Account) (*filelock.Lock, b
 	return filelock.Wait(ctx, p.lockPath(a))
 }
 
+// tryLock is Lock without the wait. It fails with filelock.ErrHeld.
+func (p *Poller) tryLock(a account.Account) (*filelock.Lock, error) {
+	if err := os.MkdirAll(p.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	return filelock.Try(p.lockPath(a))
+}
+
 // The lock is named after the account, not its directory, which a new sign-in
 // replaces.
 func (p *Poller) lockPath(a account.Account) string {
@@ -97,6 +106,9 @@ func (p *Poller) query(ctx context.Context, a account.Account) error {
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
+	if a.Auth == account.AuthOAuth && errors.Is(queryErr, quota.ErrNoSignIn) {
+		queryErr = p.explain(saveCtx, a, queryErr)
+	}
 	now := p.Clock.Now()
 	if queryErr == nil {
 		return p.Store.SaveResult(saveCtx, a, result, now)
@@ -106,6 +118,24 @@ func (p *Poller) query(ctx context.Context, a account.Account) error {
 		status = account.StatusLoginRequired
 	}
 	return errors.Join(queryErr, p.Store.SaveFailure(saveCtx, a, status, queryErr.Error(), now))
+}
+
+// explain tells a sign-in that is gone from one that claude could not read, for
+// example because the Keychain was locked. Only the first must be renewed by a
+// person.
+func (p *Poller) explain(ctx context.Context, a account.Account, queryErr error) error {
+	place := p.place(a.Dir)
+	if p.ActiveDir() == a.Dir {
+		place = ""
+	}
+	signIn, err := p.SignIns.Read(ctx, place)
+	switch {
+	case err != nil:
+		return fmt.Errorf("the stored sign-in could not be read: %w", err)
+	case signIn != nil && !signIn.Dead():
+		return errors.New("claude did not find the stored sign-in; the Keychain may have been locked")
+	}
+	return queryErr
 }
 
 func (p *Poller) ask(ctx context.Context, a account.Account) (quota.Result, error) {
@@ -167,10 +197,7 @@ func (p *Poller) RunDue(ctx context.Context, interval time.Duration) error {
 }
 
 func (p *Poller) runOne(ctx context.Context, a account.Account, interval time.Duration) error {
-	if err := os.MkdirAll(p.Dir, 0o700); err != nil {
-		return err
-	}
-	lock, err := filelock.Try(p.lockPath(a))
+	lock, err := p.tryLock(a)
 	if errors.Is(err, filelock.ErrHeld) {
 		return nil
 	}

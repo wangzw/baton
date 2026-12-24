@@ -80,6 +80,9 @@ type memory struct {
 	writes int
 	stop   int
 	after  bool
+	// locked is set while Claude Code cannot change the default sign-in.
+	locked   bool
+	unlocked int
 }
 
 var errStopped = errors.New("stopped")
@@ -89,7 +92,9 @@ func (m *memory) Read(_ context.Context, dir string) (credential.SignIn, error) 
 }
 
 func (m *memory) Write(_ context.Context, dir string, signIn credential.SignIn) error {
-	m.writes++
+	if m.writes++; dir == "" && !m.locked {
+		m.unlocked++
+	}
 	if m.writes == m.stop && !m.after {
 		return errStopped
 	}
@@ -495,6 +500,103 @@ func TestGroupsInUse(t *testing.T) {
 		// or by the original sign-in.
 		if err := p.Moved(ctx, get(t, ctx, p, "b"), ""); err != nil || p.Enabled() || !strings.Contains(string(m.stored[""]), `"own"`) {
 			t.Errorf("Moved: %v, enabled %v, default %s", err, p.Enabled(), m.stored[""])
+		}
+	})
+}
+
+func (m *memory) Lock(context.Context) (func(), error) {
+	m.locked = true
+	return func() { m.locked = false }, nil
+}
+
+func TestTheDefaultSignInIsChangedUnderTheLockOfClaudeCode(t *testing.T) {
+	signedIn(t, nil, 1, 1, func(ctx context.Context, p *Poller, m *memory, _ *clockAt) {
+		if err := p.Enable(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		a, b := get(t, ctx, p, "a"), get(t, ctx, p, "b")
+		steps := []error{p.Switch(ctx, &a), p.Switch(ctx, &b), p.Moved(ctx, b, ""), p.Disable(ctx)}
+		if err := errors.Join(steps...); err != nil || p.Enabled() {
+			t.Fatal(err)
+		}
+		if m.unlocked > 0 || m.locked {
+			t.Errorf("%d writes without the lock, still locked %v", m.unlocked, m.locked)
+		}
+	})
+}
+
+// A running query reads the account's own sign-in, which a change takes away.
+func TestAnAccountBeingQueriedIsNotPutInUse(t *testing.T) {
+	signedIn(t, nil, 1, 1, func(ctx context.Context, p *Poller, m *memory, _ *clockAt) {
+		if err := p.Enable(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		a, b := get(t, ctx, p, "a"), get(t, ctx, p, "b")
+		if err := p.Switch(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		lock, _, err := p.Lock(ctx, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		if err := p.Switch(short, &b); err == nil || p.ActiveDir() != "dir-a" {
+			t.Errorf("changed during a query: %v, %s", err, p.ActiveDir())
+		}
+		done := make(chan error)
+		go func() { done <- p.Switch(ctx, &b) }()
+		time.Sleep(100 * time.Millisecond)
+		lock.Release()
+		if err := <-done; err != nil || p.ActiveDir() != "dir-b" {
+			t.Errorf("after the query: %v, %s", err, p.ActiveDir())
+		}
+	})
+}
+
+func TestAnExpiredTokenDoesNotHoldTheAccount(t *testing.T) {
+	offline := errors.New("offline")
+	q := func(context.Context, string) (quota.Result, error) { return quota.Result{}, offline }
+	signedIn(t, q, 1, 1, func(ctx context.Context, p *Poller, m *memory, now *clockAt) {
+		if err := p.Enable(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		login := m.stored[""].LoginExpiresAt() / 1000
+		// Shortly before it expires a session may renew it, so baton waits.
+		m.stored[""] = signIn("old", now.Now().Unix()+60, login)
+		if err := p.Disable(ctx); err == nil || !p.Enabled() {
+			t.Errorf("Disable during a renewal: %v", err)
+		}
+		m.stored[""] = signIn("old", now.Now().Unix()-3600, login)
+		if err := p.Disable(ctx); err != nil || p.Enabled() || !strings.Contains(string(m.stored[""]), `"own"`) {
+			t.Errorf("Disable: %v, default %s", err, m.stored[""])
+		}
+	})
+}
+
+func TestADeadSuccessorIsPassedOver(t *testing.T) {
+	signedIn(t, nil, 1, 1, func(ctx context.Context, p *Poller, m *memory, now *clockAt) {
+		if err := p.Store.Create(ctx, "c", "dir-c", account.Credential{Login: &quota.Login{Email: "c@x.test"}}, result(1), account.DefaultSettings(), now.Now()); err != nil {
+			t.Fatal(err)
+		}
+		m.stored[p.place("dir-c")] = signIn("c", 90_000, 5_000_000)
+		if err := p.Enable(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		c := get(t, ctx, p, "c")
+		if err := p.Switch(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+		dead := credential.SignIn(`{"accessToken":"","refreshToken":"","expiresAt":0,"refreshTokenExpiresAt":2000000000}`)
+		first, _ := best([]account.Account{get(t, ctx, p, "a"), get(t, ctx, p, "b")}, account.DefaultGroup, now.Now())
+		m.stored[p.place(first.Dir)] = dead
+		if err := p.Moved(ctx, c, ""); err != nil || p.ActiveDir() == "dir-c" || p.ActiveDir() == first.Dir {
+			t.Fatalf("Moved: %v, %s", err, p.ActiveDir())
+		}
+		last := get(t, ctx, p, strings.TrimPrefix(p.ActiveDir(), "dir-"))
+		delete(m.stored, p.place("dir-c"))
+		if err := p.Moved(ctx, last, ""); err != nil || p.Enabled() || !strings.Contains(string(m.stored[""]), `"own"`) {
+			t.Errorf("Moved without a successor: %v, default %s", err, m.stored[""])
 		}
 	})
 }

@@ -53,6 +53,7 @@ case "$1 $2" in
 	printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%%s","orgId":"o1","orgName":"%%s","subscriptionType":"team","loginExpiresAt":"2099-01-23T06:18:26.763Z"}' "$(email)" "$(email | grep -q @work && echo Work || echo Org)"; exit;;
 "auth logout") echo "$(email)" >> "%[1]s/logouts"; rm "$who"; exit;;
 esac
+if [ -f "%[1]s/keychain-locked" ]; then echo '{"type":"result","is_error":true,"result":"Not logged in"}'; exit 1; fi
 if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
 	[ -f "$who" ] && ! grep -q noquota "$who" || { echo '{"type":"result","is_error":true,"result":"Not logged in"}'; exit 1; }
 fi
@@ -1095,6 +1096,37 @@ func TestSetTokenTellsThatSwitchingIsOff(t *testing.T) {
 	if got := f.must(goodToken, "set-token", "--token-file", "-", "a"); !strings.Contains(got.stderr, "switching is off") {
 		t.Errorf("set-token does not tell that switching is off: %s", got.stderr)
 	}
+	f.uses("own@x.test")
+}
+
+func TestAnUnreadableSignInIsQueriedAgain(t *testing.T) {
+	f := newFixture(t)
+	f.must("a@x.test\n", "login", "a")
+	locked := filepath.Join(filepath.Dir(f.claude), "keychain-locked")
+	if err := os.WriteFile(locked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.run("", "refresh", "a"); got.status != 1 {
+		t.Fatalf("refresh: %+v", got)
+	}
+	if got := f.must("", "show", "--json", "a"); !strings.Contains(got.stdout, `"status": "error"`) {
+		t.Errorf("a stored sign-in counts as ended: %s", got.stdout)
+	}
+}
+
+func TestAFailedRemovalCanBeRepeated(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("", "enable")
+	inUse := f.defaultSignIn()
+	f.setDefault("new@x.test", 3_500_000_000_000)
+	f.refused("changed outside baton", "", "remove", "a")
+	f.must("", "show", "a")
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".claude", ".credentials.json"), []byte(inUse), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.must("", "remove", "a")
 	f.uses("own@x.test")
 }
 

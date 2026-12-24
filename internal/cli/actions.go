@@ -447,10 +447,14 @@ func (p *program) remove(ctx context.Context, in config.Invocation) error {
 		if a, err = store.Reload(ctx, a.ID); err != nil {
 			return err
 		}
+		// While its sign-in is in use the account stays, so that this can be repeated.
+		if err := p.moved(ctx, poller, a, ""); err != nil {
+			return err
+		}
 		if err := store.Delete(ctx, a.ID); err != nil {
 			return err
 		}
-		if err := errors.Join(p.moved(ctx, poller, a, ""), discard(ctx, run, poller.AccountDir(a), a.Auth == account.AuthOAuth), poller.RemoveLock(a)); err != nil {
+		if err := errors.Join(discard(ctx, run, poller.AccountDir(a), a.Auth == account.AuthOAuth), poller.RemoveLock(a)); err != nil {
 			return fmt.Errorf("the account was removed, but not all that belongs to it: %w", err)
 		}
 		if p.json {

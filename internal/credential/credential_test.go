@@ -222,3 +222,43 @@ func TestARunningSessionFollows(t *testing.T) {
 	}
 	t.Error("the session kept the old sign-in")
 }
+
+func TestLock(t *testing.T) {
+	isolate(t)
+	home, _ := os.UserHomeDir()
+	locks := []string{filepath.Join(home, ".claude", ".oauth_refresh.lock"), filepath.Join(home, ".claude.lock"), filepath.Join(home, ".claude", ".storage-write.lock")}
+	held := func() (count int) {
+		for _, path := range locks {
+			if _, err := os.Stat(path); err == nil {
+				count++
+			}
+		}
+		return count
+	}
+	release, err := Store{}.Lock(context.Background())
+	if err != nil || held() != 3 {
+		t.Fatalf("Lock: %v, %d locks", err, held())
+	}
+	release()
+	for _, path := range locks {
+		if held() != 0 {
+			t.Fatalf("%d locks remain", held())
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		short, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		if _, err := (Store{}).Lock(short); err == nil || held() != 1 {
+			t.Errorf("Lock while Claude Code holds %s: %v, %d locks", path, err, held())
+		}
+		cancel()
+		old := time.Now().Add(-2 * lockStale)
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if release, err = (Store{}).Lock(context.Background()); err != nil {
+			t.Fatalf("Lock with a lock left behind: %v", err)
+		}
+		release()
+	}
+}

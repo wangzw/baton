@@ -37,6 +37,17 @@ type Result struct {
 // ErrLoginRequired reports a token or sign-in Anthropic no longer accepts.
 var ErrLoginRequired = errors.New("the token or sign-in is invalid or has expired")
 
+// ErrNoSignIn is an ErrLoginRequired for which Claude Code found no sign-in. It
+// says the same when it could not read the one there is.
+var ErrNoSignIn error = noSignIn{}
+
+type noSignIn struct{}
+
+func (noSignIn) Error() string { return ErrLoginRequired.Error() }
+func (noSignIn) Unwrap() error { return ErrLoginRequired }
+
+const notLoggedIn = "not logged in"
+
 const (
 	maxOutput    = 16 << 20
 	maxStderr    = 64 << 10
@@ -134,6 +145,8 @@ func (r Runner) Query(ctx context.Context, dir, token string, shared bool) (Resu
 		return Result{}, fmt.Errorf("claude did not finish within %s", r.Timeout)
 	case errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist):
 		return Result{}, fmt.Errorf("claude program %q not found; set its path with --claude or BATON_CLAUDE", r.Claude)
+	case out.failed && strings.Contains(strings.ToLower(out.message), notLoggedIn):
+		return Result{}, fmt.Errorf("%w: %s", ErrNoSignIn, detail(out.message))
 	case out.loginRequired():
 		return Result{}, fmt.Errorf("%w: %s", ErrLoginRequired, detail(out.message))
 	case out.failed:
@@ -160,7 +173,7 @@ func (o output) loginRequired() bool {
 		return true
 	}
 	text := strings.ToLower(o.message)
-	for _, sign := range []string{"api error: 401", "not logged in", "invalid bearer token", "token has expired", "token has been revoked", "reached its time limit", "claude auth login"} {
+	for _, sign := range []string{"api error: 401", "invalid bearer token", "token has expired", "token has been revoked", "reached its time limit", "claude auth login"} {
 		if strings.Contains(text, sign) {
 			return true
 		}
