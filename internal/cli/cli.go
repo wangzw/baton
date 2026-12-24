@@ -11,8 +11,8 @@ import (
 	"github.com/vislake/speed/pkg/core"
 )
 
-// Version is the program's version.
-const Version = "0.1.0"
+// Version is the program's version, which the Makefile sets.
+var Version = "dev"
 
 const (
 	defaultInterval = 5 * time.Minute

@@ -4,11 +4,13 @@ Register several Claude Code accounts, let a daemon query their quota on a sched
 
 ## Usage
 
-Install Claude Code first, then build `baton` (the build needs access to `github.com/wangzw/speed`):
+Install Claude Code first, then the latest release of `baton`:
 
 ```bash
-make build
+curl -fsSL https://raw.githubusercontent.com/wangzw/baton/main/install.sh | sh
 ```
+
+The script checks the download against the checksums of the release and puts `baton` into `~/.local/bin`. Set `BATON_INSTALL_DIR` for another directory or `BATON_VERSION` for a certain release, such as `v0.1.0`. To build from source instead, run `make install`; `BINDIR` changes the directory.
 
 There are two ways to register an account, and you can mix them.
 
@@ -126,3 +128,7 @@ On macOS this is a launchd user agent that logs to `~/.baton/daemon.log`. On Lin
 The service remembers the paths of `baton` and `claude`, options such as `--interval`, and the proxy settings from the time of installation. Run `baton service install` again after moving a program or changing the proxy or an option. Do the same after rebuilding or upgrading `baton`, because the running service keeps the old version until then. Stop a `baton daemon` that runs in the foreground before installing the service.
 
 The service runs the `baton` that installed it, from where that file is. Install the program to its final place first.
+
+## Development
+
+`make check` runs the checks that CI runs on Linux and macOS, each on x86-64 and arm64. Pushing a tag such as `v0.1.0` runs them again, builds the program for the four platforms and publishes a GitHub release.
