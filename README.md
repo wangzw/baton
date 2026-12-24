@@ -7,10 +7,10 @@ Register several Claude Code accounts, let a daemon query their quota on a sched
 Install Claude Code first, then the latest release of `baton`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wangzw/baton/main/install.sh | sh
+curl -fsSL https://github.com/wangzw/baton/releases/latest/download/install.sh | sh
 ```
 
-The script checks the download against the checksums of the release and puts `baton` into `~/.local/bin`. Set `BATON_INSTALL_DIR` for another directory or `BATON_VERSION` for a certain release, such as `v0.1.0`. To build from source instead, run `make install`; `BINDIR` changes the directory.
+The script checks the download against the checksums of the release and puts `baton` into `~/.local/bin`. Set `BATON_INSTALL_DIR` for another directory or `BATON_VERSION` for a certain release, such as `v0.1.0`. Every release has its own `install.sh`, which installs that release by default. To build from source instead, run `make install`; `BINDIR` changes the directory.
 
 There are two ways to register an account, and you can mix them.
 

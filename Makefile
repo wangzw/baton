@@ -24,9 +24,14 @@ check:
 	GOOS=darwin GOARCH=arm64 go vet ./...
 	go test -race ./...
 
-dist: $(PLATFORMS:%=dist/baton-%)
+dist: $(PLATFORMS:%=dist/baton-%) dist/install.sh
 
-.PHONY: $(PLATFORMS:%=dist/baton-%)
+.PHONY: $(PLATFORMS:%=dist/baton-%) dist/install.sh
+dist/install.sh:
+	mkdir -p dist
+	sed 's/^release=$$/release=$(VERSION)/' install.sh > $@
+	grep -qx 'release=$(VERSION)' $@
+
 $(PLATFORMS:%=dist/baton-%): dist/baton-%:
 	CGO_ENABLED=0 GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) \
 		go build -trimpath -ldflags '-s -w $(LDFLAGS)' -o $@ ./cmd/baton

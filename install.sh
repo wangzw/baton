@@ -1,9 +1,13 @@
 #!/bin/sh
 # Installs a released baton. Environment variables:
-#   BATON_VERSION       release to install, such as v0.1.0; the latest by default
+#   BATON_VERSION       release to install, such as v0.1.0; by default the one this
+#                       script was published with
 #   BATON_INSTALL_DIR   directory for the program; ~/.local/bin by default
 #   BATON_DOWNLOAD_URL  where to download from instead of GitHub
 set -eu
+
+# make dist fills in the release. When it is empty, the latest one is installed.
+release=
 
 fail() {
 	echo "install.sh: $*" >&2
@@ -46,8 +50,9 @@ main() {
 	fi
 
 	releases=https://github.com/wangzw/baton/releases
-	if [ -n "${BATON_VERSION:-}" ]; then
-		url=$releases/download/$BATON_VERSION
+	release=${BATON_VERSION:-$release}
+	if [ -n "$release" ]; then
+		url=$releases/download/$release
 	else
 		url=$releases/latest/download
 	fi

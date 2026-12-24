@@ -27,7 +27,7 @@ jobs:
           # A release is built from scratch, not from a cache another run wrote.
           cache: false
       - run: make dist VERSION="$GITHUB_REF_NAME"
-      - run: sha256sum baton-* > checksums.txt
+      - run: sha256sum baton-* install.sh > checksums.txt
         working-directory: dist
       - name: Publish
         env:
@@ -36,4 +36,4 @@ jobs:
           prerelease=
           case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --generate-notes $prerelease dist/baton-* dist/checksums.txt
+            --generate-notes $prerelease dist/baton-* dist/install.sh dist/checksums.txt
