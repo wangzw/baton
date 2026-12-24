@@ -128,9 +128,33 @@ func (h Home) DaemonRunning() bool {
 	return errors.Is(err, filelock.ErrHeld)
 }
 
-// Log says what a run logs to standard error: the lowest level, and the format
-// text or json.
-type Log struct{ Level, Format string }
+// Log says what a run logs: the lowest level, the format text or json, and the
+// file it goes to instead of standard error.
+type Log struct{ Level, Format, File string }
+
+// A log file and its archives take up to 20 MB.
+const (
+	logFileMB   = 5
+	logArchives = 3
+	errorsLimit = 1 << 20
+)
+
+// ErrorLog receives what the daemon prints outside its log on macOS, such as
+// the reason why it could not start.
+func (h Home) ErrorLog() string { return h.file("daemon-errors.log") }
+
+// TrimErrorLog empties the error log when it has grown large. A daemon that
+// fails at every start would fill the disk otherwise.
+func (h Home) TrimErrorLog() error {
+	info, err := os.Stat(h.ErrorLog())
+	if errors.Is(err, fs.ErrNotExist) || err == nil && info.Size() <= errorsLimit {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.Truncate(h.ErrorLog(), 0)
+}
 
 type defaults []byte
 
@@ -139,11 +163,18 @@ func (d defaults) Data() []byte   { return d }
 
 func (h Home) defaults(key string, output Log) (defaults, error) {
 	dsn := url.URL{Scheme: "file", Path: h.database(), RawQuery: "_journal_mode=WAL&_busy_timeout=5000"}
+	destination := map[string]any{"to": "stderr", "format": output.Format}
+	if output.File != "" {
+		destination = map[string]any{
+			"to": "file", "format": output.Format, "path": output.File,
+			"max-size-mb": logFileMB, "max-files": logArchives,
+		}
+	}
 	return json.Marshal(map[string]any{
 		"db": map[string]any{"sqlite": map[string]any{"dsn": dsn.String(), "encryption-key": key}},
 		"log": map[string]any{
 			"level":   output.Level,
-			"outputs": []map[string]any{{"to": "stderr", "format": output.Format}},
+			"outputs": []map[string]any{destination},
 		},
 	})
 }

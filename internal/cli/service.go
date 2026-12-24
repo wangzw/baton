@@ -23,7 +23,7 @@ const serviceStart = 15 * time.Second
 var errOtherDaemon = errors.New("a daemon is already running outside the service; stop it first")
 
 func (p *program) installService(ctx context.Context, in config.Invocation) error {
-	var params daemonParams
+	var params installParams
 	if err := in.Decode(&params); err != nil {
 		return err
 	}
@@ -51,13 +51,18 @@ func (p *program) installService(ctx context.Context, in config.Invocation) erro
 	if h.DaemonRunning() {
 		return errOtherDaemon
 	}
+	command := []string{
+		executable, "daemon", "--home", string(h), "--claude", querier.Claude,
+		"--interval", params.Interval.String(), "--timeout", params.Timeout.String(),
+	}
+	if runtime.GOOS == "darwin" {
+		// launchd never shortens a file. On Linux the journal limits itself.
+		command = append(command, "--log-file", serviceLog(h))
+	}
 	if err := service.Install(ctx, service.Definition{
-		Command: []string{
-			executable, "daemon", "--home", string(h), "--claude", querier.Claude,
-			"--interval", params.Interval.String(), "--timeout", params.Timeout.String(),
-		},
+		Command:     command,
 		Environment: serviceEnvironment(querier),
-		Log:         serviceLog(h),
+		Errors:      h.ErrorLog(),
 	}); err != nil {
 		return fmt.Errorf("the service could not be installed: %w", err)
 	}
@@ -75,7 +80,7 @@ func serviceLog(h assembly.Home) string { return filepath.Join(string(h), "daemo
 func awaitDaemon(ctx context.Context, h assembly.Home) error {
 	for deadline := time.Now().Add(serviceStart); !h.DaemonRunning(); {
 		if time.Now().After(deadline) {
-			where := serviceLog(h)
+			where := h.ErrorLog() + " and " + serviceLog(h)
 			if runtime.GOOS != "darwin" {
 				where = "journalctl --user -u baton"
 			}

@@ -34,9 +34,9 @@ type Definition struct {
 	Command []string
 	// Environment holds entries of the form NAME=value.
 	Environment []string
-	// Log is the file that receives the output on macOS. systemd keeps it in
-	// its journal.
-	Log string
+	// Errors is the file that receives standard error on macOS. systemd keeps
+	// it in its journal.
+	Errors string
 }
 
 // Path is the file that defines the service.
@@ -71,7 +71,7 @@ func Installed() bool {
 // Install defines the service, replacing an earlier definition, and starts it
 // now and at every login.
 func Install(ctx context.Context, d Definition) error {
-	for _, value := range slices.Concat(d.Command, d.Environment, []string{d.Log}) {
+	for _, value := range slices.Concat(d.Command, d.Environment, []string{d.Errors}) {
 		if strings.ContainsFunc(value, func(r rune) bool { return r < ' ' }) {
 			return errors.New("a path or variable of the service contains a control character")
 		}
@@ -321,7 +321,7 @@ func plist(d Definition) []byte {
 	<integer>30</integer>
 	<key>StandardErrorPath</key>
 `)
-	text("\t", "string", d.Log)
+	text("\t", "string", d.Errors)
 	b.WriteString("</dict>\n</plist>\n")
 	return b.Bytes()
 }

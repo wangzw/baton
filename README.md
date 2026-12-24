@@ -165,7 +165,7 @@ baton service uninstall    # stop and remove
 
 While the service is stopped, quotas are not queried and accounts are not switched. Claude Code keeps using the account that was chosen last; `baton disable` restores the original sign-in.
 
-On macOS this is a launchd user agent that logs to `~/.baton/daemon.log`. On Linux it is a systemd user service: read its log with `journalctl --user -u baton`, and run `loginctl enable-linger` if it should keep running after you log out.
+On macOS this is a launchd user agent that logs to `~/.baton/daemon.log`, with errors at startup in `~/.baton/daemon-errors.log`. The log is rotated at 5 MB and three old files are kept, so the logs never take more than about 21 MB. On Linux it is a systemd user service: read its log with `journalctl --user -u baton`, whose size the journal limits, and run `loginctl enable-linger` if it should keep running after you log out.
 
 The service remembers the paths of `baton` and `claude`, options such as `--interval`, and the proxy settings from the time of installation. Run `baton service install` again after moving a program or changing the proxy or an option. Do the same after rebuilding or upgrading `baton`, because the running service keeps the old version until then. Stop a `baton daemon` that runs in the foreground before installing the service.
 

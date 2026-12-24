@@ -27,6 +27,14 @@ type (
 		Timeout  time.Duration `config:"timeout"`
 		Interval time.Duration `config:"interval"`
 		JSON     bool          `config:"json"`
+		LogFile  string        `config:"log-file"`
+	}
+	installParams struct {
+		Home     string        `config:"home"`
+		Claude   string        `config:"claude"`
+		Timeout  time.Duration `config:"timeout"`
+		Interval time.Duration `config:"interval"`
+		JSON     bool          `config:"json"`
 	}
 	tokenParams struct {
 		Home      string        `config:"home"`
@@ -102,6 +110,7 @@ func items(keys ...string) map[string]config.Item {
 		"claude":     withEnv("claude", "BATON_CLAUDE", "PATH", "name or path of the claude program"),
 		"timeout":    withEnv("timeout", "BATON_TIMEOUT", "DURATION", "longest time one query may take"),
 		"interval":   withEnv("interval", "BATON_INTERVAL", "DURATION", "time between two queries of an account, at least 5m"),
+		"log-file":   flagOnly("log-file", "PATH", "write the log to this file, which is rotated, instead of standard error"),
 		"json":       flagOnly("json", "", "print JSON"),
 		"email":      flagOnly("email", "EMAIL", "fill in this email address on the sign-in page and accept no other account"),
 		"token-file": flagOnly("token-file", "PATH", "read the token from this file, - for standard input; prompts when not given"),
@@ -152,13 +161,13 @@ func (p *program) app(args []string) *config.App {
 	p.command(root, "daemon", p.daemon, config.ClientSpec{
 		Short:  "run in the foreground and query every account on a schedule",
 		Params: daemonParams{Claude: "claude", Timeout: defaultTimeout, Interval: defaultInterval},
-		Items:  items("home", "claude", "timeout", "interval", "json"),
+		Items:  items("home", "claude", "timeout", "interval", "log-file", "json"),
 	})
 	service := root.Sub("service")
 	service.Describe("run the daemon as a service of this user", "")
 	p.command(service, "install", p.installService, config.ClientSpec{
 		Short:  "install the service or update it, and start it now and at every login",
-		Params: daemonParams{Claude: "claude", Timeout: defaultTimeout, Interval: defaultInterval},
+		Params: installParams{Claude: "claude", Timeout: defaultTimeout, Interval: defaultInterval},
 		Items:  items("home", "claude", "timeout", "interval", "json"),
 	})
 	p.command(service, "start", p.startService, config.ClientSpec{

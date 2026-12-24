@@ -70,6 +70,9 @@ func (p *program) daemon(ctx context.Context, in config.Invocation) error {
 	if err != nil {
 		return err
 	}
+	if err := h.TrimErrorLog(); err != nil {
+		return err
+	}
 	querier, err := runner(params.Claude, params.Timeout)
 	if err != nil {
 		return err
@@ -85,7 +88,7 @@ func (p *program) daemon(ctx context.Context, in config.Invocation) error {
 		return err
 	}
 	defer lock.Release()
-	output := assembly.Log{Level: "info", Format: "text"}
+	output := assembly.Log{Level: "info", Format: "text", File: params.LogFile}
 	if p.json {
 		output.Format = "json"
 	}

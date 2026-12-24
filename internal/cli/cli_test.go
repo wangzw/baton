@@ -628,6 +628,11 @@ func TestService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "darwin" {
+		if content, err := os.ReadFile(filepath.Join(f.home, "daemon.log")); err != nil || !strings.Contains(string(content), "daemon started") {
+			t.Errorf("log of the service = %q, %v", content, err)
+		}
+	}
 	content, err := os.ReadFile(path)
 	if err != nil || !strings.Contains(string(content), "10m0s") || !strings.Contains(string(content), "HTTPS_PROXY") {
 		t.Errorf("definition = %s, %v", content, err)
@@ -742,6 +747,53 @@ func TestServiceEnableAndDisable(t *testing.T) {
 	status(false, false)
 }
 
+func TestDaemonLimitsItsLogs(t *testing.T) {
+	f := newFixture(t)
+	f.must("", "list")
+	logFile := filepath.Join(f.home, "daemon.log")
+	size := func(pattern string) (total int64, count int) {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(filepath.Dir(f.home), "*", pattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range files {
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			total, count = total+info.Size(), count+1
+		}
+		return total, count
+	}
+	errorFile := filepath.Join(f.home, "daemon-errors.log")
+	const mb = 1 << 20
+	for range 6 {
+		// Every start writes at least one record, which finds the file full.
+		if err := os.WriteFile(logFile, bytes.Repeat([]byte("x"), 5*mb), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(errorFile, bytes.Repeat([]byte("x"), mb+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		var stdout, stderr bytes.Buffer
+		if status := Main(ctx, []string{"daemon", "--log-file", logFile}, strings.NewReader(""), &stdout, &stderr); status != 0 {
+			t.Fatalf("daemon: status %d, %s", status, stderr.String())
+		}
+		cancel()
+	}
+	if content, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(content), "daemon started") {
+		t.Errorf("the log lacks the start: %.200q, %v", content, err)
+	}
+	if total, count := size("daemon-2*.log"); count != 3 || total > 16*mb {
+		t.Errorf("%d archives with %d bytes remain, want 3", count, total)
+	}
+	if total, _ := size("daemon-errors.log"); total != 0 {
+		t.Errorf("the error file holds %d bytes", total)
+	}
+}
+
 func TestServiceLeavesAnotherDaemonAlone(t *testing.T) {
 	f := newFixture(t)
 	f.serviceManager()
@@ -809,5 +861,18 @@ func TestServiceStatusWithoutADesktopSession(t *testing.T) {
 	f.must("", "service", "stop")
 	if got := f.must("", "service", "status"); !strings.Contains(got.stdout, "The service is stopped") {
 		t.Errorf("status: %s", got.stdout)
+	}
+}
+
+func TestADaemonThatCannotStartLimitsItsErrors(t *testing.T) {
+	f := newFixture(t)
+	f.must("", "list")
+	errorFile := filepath.Join(f.home, "daemon-errors.log")
+	if err := os.WriteFile(errorFile, make([]byte, 1<<20+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.refused("not found; set its path", "", "daemon", "--claude", "no-such-claude")
+	if info, err := os.Stat(errorFile); err != nil || info.Size() != 0 {
+		t.Errorf("the error file was not emptied: %v, %v", info.Size(), err)
 	}
 }
