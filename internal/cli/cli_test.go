@@ -570,7 +570,7 @@ stop() {
 `, dir)
 	scripts := map[string]string{
 		"launchctl": common + `case $1 in
-print) [ -f "$state/pid" ];;
+print) [ -f "$state/pid" ] && printf 'x = {\n\tstate = running\n}\n';;
 bootout) stop;;
 bootstrap)
 	sed -n '/<array>/,/<.array>/s/.*<string>\(.*\)<.string>.*/\1/p' "$3" | sed 's/&#34;/"/g; s/&#39;/'"'"'/g; s/&amp;/\&/g' > "$state/arguments"
@@ -581,7 +581,8 @@ esac
 `,
 		"systemctl": common + `case $2 in
 stop|disable) stop;;
-restart)
+is-active) if [ -f "$state/pid" ]; then echo active; else echo inactive; exit 3; fi;;
+start|restart)
 	stop
 	line=$(sed -n 's/^ExecStart=//p' "$XDG_CONFIG_HOME/systemd/user/baton.service" | sed 's/%%/%/g; s/\$\$/\\$/g')
 	eval "set -- $line"
@@ -633,6 +634,59 @@ func TestService(t *testing.T) {
 	running(false)
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("the definition remains: %v", err)
+	}
+}
+
+func TestServiceStartAndStop(t *testing.T) {
+	f := newFixture(t)
+	f.serviceManager()
+	status := func(installed, running bool) {
+		t.Helper()
+		var got struct{ Installed, Running bool }
+		if err := json.Unmarshal([]byte(f.must("", "service", "status", "--json").stdout), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Installed != installed || got.Running != running {
+			t.Errorf("status = %+v, want installed %v and running %v", got, installed, running)
+		}
+	}
+	status(false, false)
+	f.refused("the service is not installed", "", "service", "start")
+	f.refused("the service is not installed", "", "service", "stop")
+	f.must("", "service", "install", "--interval", "10m")
+	status(true, true)
+	for range 2 {
+		f.must("", "service", "stop")
+		status(true, false)
+	}
+	if got := f.must("", "list", "--json"); strings.Contains(got.stdout, `"daemon_running": true`) {
+		t.Errorf("the daemon still runs:\n%s", got.stdout)
+	}
+	path, err := service.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content, err := os.ReadFile(path); err != nil || !strings.Contains(string(content), "10m0s") {
+		t.Errorf("stopping changed the definition: %s, %v", content, err)
+	}
+
+	lock, err := filelock.Try(filepath.Join(f.home, "daemon.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.refused("already running outside the service", "", "service", "start")
+	status(true, false)
+	lock.Release()
+
+	for range 2 {
+		f.must("", "service", "start")
+		status(true, true)
+	}
+	if got := f.must("", "list", "--json"); !strings.Contains(got.stdout, `"daemon_running": true`) {
+		t.Errorf("the daemon does not run:\n%s", got.stdout)
+	}
+	if got := f.must("", "service", "status"); !strings.Contains(got.stdout, "running") || !strings.Contains(got.stdout, path) {
+		t.Errorf("status: %s", got.stdout)
 	}
 }
 

@@ -60,7 +60,7 @@ type (
 		JSON bool   `config:"json"`
 		Name string `config:"name"`
 	}
-	uninstallParams struct {
+	serviceParams struct {
 		Home string `config:"home"`
 		JSON bool   `config:"json"`
 	}
@@ -161,8 +161,17 @@ func (p *program) app(args []string) *config.App {
 		Params: daemonParams{Claude: "claude", Timeout: defaultTimeout, Interval: defaultInterval},
 		Items:  items("home", "claude", "timeout", "interval", "json"),
 	})
+	p.command(service, "start", p.startService, config.ClientSpec{
+		Short: "start the installed service", Params: serviceParams{}, Items: items("home", "json"),
+	})
+	p.command(service, "stop", p.stopService, config.ClientSpec{
+		Short: "stop the service until the next login", Params: serviceParams{}, Items: items("home", "json"),
+	})
+	p.command(service, "status", p.serviceStatus, config.ClientSpec{
+		Short: "show whether the service is installed and running", Params: serviceParams{}, Items: items("home", "json"),
+	})
 	p.command(service, "uninstall", p.uninstallService, config.ClientSpec{
-		Short: "stop the service and remove it", Params: uninstallParams{}, Items: items("home", "json"),
+		Short: "stop the service and remove it", Params: serviceParams{}, Items: items("home", "json"),
 	})
 	p.command(root, "login", p.login, config.ClientSpec{
 		Short:  "sign in to an account in the browser, adding it when it is new",

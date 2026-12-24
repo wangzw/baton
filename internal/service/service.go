@@ -25,7 +25,7 @@ const (
 	stopTimeout = 30 * time.Second
 )
 
-// ErrNotInstalled reports that there is no service to remove.
+// ErrNotInstalled reports that there is no service to act on.
 var ErrNotInstalled = errors.New("the service is not installed")
 
 // Definition is what the service runs.
@@ -91,10 +91,7 @@ func Install(ctx context.Context, d Definition) error {
 		if err := write(path, plist(d)); err != nil {
 			return err
 		}
-		if err := run(ctx, "launchctl", "enable", target()); err != nil {
-			return err
-		}
-		return run(ctx, "launchctl", "bootstrap", domain(), path)
+		return load(ctx, path)
 	}
 	if err := write(path, systemdUnit(d)); err != nil {
 		return err
@@ -108,8 +105,52 @@ func Install(ctx context.Context, d Definition) error {
 	return run(ctx, "systemctl", "--user", "restart", unit)
 }
 
+// Running reports whether the program of the service runs.
+func Running(ctx context.Context) (bool, error) {
+	if !Installed() {
+		return false, nil
+	}
+	if runtime.GOOS == "darwin" {
+		output, err := exec.CommandContext(ctx, "launchctl", "print", target()).Output()
+		var exit *exec.ExitError
+		if err != nil && !errors.As(err, &exit) {
+			return false, err
+		}
+		return bytes.Contains(output, []byte("\n\tstate = running\n")), ctx.Err()
+	}
+	// The state is on standard output, with a failing status unless it is active.
+	output, err := exec.CommandContext(ctx, "systemctl", "--user", "is-active", unit).Output()
+	state := strings.TrimSpace(string(output))
+	if state == "" && err != nil {
+		return false, fmt.Errorf("systemctl --user is-active %s: %w", unit, err)
+	}
+	return state == "active", ctx.Err()
+}
+
+// Start runs the installed service as it is defined.
+func Start(ctx context.Context) error {
+	if !Installed() {
+		return ErrNotInstalled
+	}
+	if runtime.GOOS != "darwin" {
+		return run(ctx, "systemctl", "--user", "start", unit)
+	}
+	path, err := Path()
+	if err != nil {
+		return err
+	}
+	// A loaded service that does not run is waiting to be restarted.
+	if loaded(ctx) {
+		return run(ctx, "launchctl", "kickstart", target())
+	}
+	return load(ctx, path)
+}
+
 // Stop ends the running service. It starts again at the next login.
 func Stop(ctx context.Context) error {
+	if !Installed() {
+		return ErrNotInstalled
+	}
 	if runtime.GOOS == "darwin" {
 		return unload(ctx)
 	}
@@ -145,6 +186,13 @@ func target() string { return domain() + "/" + label }
 
 func loaded(ctx context.Context) bool {
 	return exec.CommandContext(ctx, "launchctl", "print", target()).Run() == nil
+}
+
+func load(ctx context.Context, path string) error {
+	if err := run(ctx, "launchctl", "enable", target()); err != nil {
+		return err
+	}
+	return run(ctx, "launchctl", "bootstrap", domain(), path)
 }
 
 // unload removes the service from launchd and waits until it has ended, since
