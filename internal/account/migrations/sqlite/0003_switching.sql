@@ -1,0 +1,7 @@
+ALTER TABLE accounts ADD COLUMN switching TEXT NOT NULL DEFAULT 'auto';
+
+ALTER TABLE accounts ADD COLUMN group_name TEXT NOT NULL DEFAULT 'default';
+
+ALTER TABLE accounts ADD COLUMN five_hour_limit REAL NOT NULL DEFAULT 90;
+
+ALTER TABLE accounts ADD COLUMN seven_day_limit REAL NOT NULL DEFAULT 95;

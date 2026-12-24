@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -117,7 +119,7 @@ func (p *program) add(ctx context.Context, in config.Invocation) error {
 		if err != nil {
 			return err
 		}
-		return p.enroll(ctx, s, params.Name, nil, func(context.Context, string) (account.Credential, error) {
+		return p.enroll(ctx, s, params.Name, nil, "", func(context.Context, string) (account.Credential, error) {
 			return account.Credential{Token: token}, nil
 		})
 	})
@@ -138,7 +140,7 @@ func (p *program) setToken(ctx context.Context, in config.Invocation) error {
 		if err != nil {
 			return err
 		}
-		return p.enroll(ctx, s, params.Name, &current, func(context.Context, string) (account.Credential, error) {
+		return p.enroll(ctx, s, params.Name, &current, "", func(context.Context, string) (account.Credential, error) {
 			return account.Credential{Token: token}, nil
 		})
 	})
@@ -153,6 +155,11 @@ func (p *program) login(ctx context.Context, in config.Invocation) error {
 	if err := checkName(params.Name); err != nil {
 		return err
 	}
+	if params.Group != "" {
+		if err := checkLabel("group", params.Group); err != nil {
+			return err
+		}
+	}
 	return p.withStore(ctx, params.Home, params.Claude, params.Timeout, func(ctx context.Context, s session) error {
 		var current *account.Account
 		email := params.Email
@@ -160,13 +167,16 @@ func (p *program) login(ctx context.Context, in config.Invocation) error {
 		switch {
 		case err == nil:
 			current = &found
+			if params.Group != "" && params.Group != found.Settings.Group && found.Auth == account.AuthOAuth {
+				return fmt.Errorf("account %q is in group %q already; use baton set %s --group to move it", found.Name, found.Settings.Group, strconv.Quote(found.Name))
+			}
 			if email == "" {
 				email = found.Email
 			}
 		case !errors.Is(err, account.ErrNotFound):
 			return err
 		}
-		return p.enroll(ctx, s, params.Name, current, func(ctx context.Context, path string) (account.Credential, error) {
+		return p.enroll(ctx, s, params.Name, current, params.Group, func(ctx context.Context, path string) (account.Credential, error) {
 			// The sign-in talks to a person, so standard output stays free for the result.
 			login, err := s.runner.Login(ctx, path, email, p.stdin, p.stderr)
 			if err != nil {
@@ -214,10 +224,11 @@ func (p *program) withStore(ctx context.Context, path, claude string, timeout ti
 }
 
 // enroll obtains a credential in a new directory, reads the quota with it and
-// saves both, as a new account or in place of what current has. Until then
+// saves both, as a new account or in place of what current has. A group is given
+// only for an account that is not in one yet. Until then
 // current keeps working; when a step fails, nothing of the attempt remains.
 func (p *program) enroll(
-	ctx context.Context, s session, name string, current *account.Account,
+	ctx context.Context, s session, name string, current *account.Account, group string,
 	obtain func(ctx context.Context, path string) (account.Credential, error),
 ) error {
 	random := make([]byte, 8)
@@ -229,7 +240,7 @@ func (p *program) enroll(
 
 	obtained, err := obtain(ctx, path)
 	if err == nil {
-		err = p.save(ctx, s, name, current, dir, obtained)
+		err = p.save(ctx, s, name, current, group, dir, obtained)
 	}
 	if err != nil {
 		return fmt.Errorf("nothing was saved: %w", errors.Join(err, discard(ctx, s.runner, path, signedIn(ctx, path))))
@@ -242,7 +253,7 @@ func (p *program) enroll(
 		if obtained.Login == nil {
 			moved = ""
 		}
-		if err := newPoller(s.home, s.store, nil).Moved(ctx, current.Dir, moved); err != nil {
+		if err := p.moved(ctx, newPoller(s.home, s.store, nil), *current, moved); err != nil {
 			return fmt.Errorf("the account was updated, but running sessions still use its old sign-in: %w", err)
 		}
 		old := filepath.Join(s.home.Accounts(), current.Dir)
@@ -250,10 +261,29 @@ func (p *program) enroll(
 			return fmt.Errorf("the account was updated, but its old sign-in was not removed completely: %w", err)
 		}
 	}
+	if obtained.Login != nil {
+		a, err := s.store.Get(ctx, name)
+		if err != nil {
+			return err
+		}
+		if err := p.noteShared(ctx, s.store, a); err != nil {
+			return err
+		}
+	}
 	return p.printNamed(ctx, s.home, s.store, name)
 }
 
-func (p *program) save(ctx context.Context, s session, name string, current *account.Account, dir string, obtained account.Credential) error {
+// moved tells when nothing could take the place of an account in use.
+func (p *program) moved(ctx context.Context, poller *poll.Poller, from account.Account, to string) error {
+	before := poller.Enabled()
+	err := poller.Moved(ctx, from, to)
+	if before && !poller.Enabled() {
+		p.note("note: no other account of group %q could take over, so switching is off and Claude Code uses your own sign-in again", from.Settings.Group)
+	}
+	return err
+}
+
+func (p *program) save(ctx context.Context, s session, name string, current *account.Account, group string, dir string, obtained account.Credential) error {
 	if err := s.store.CheckAvailable(ctx, obtained, name); err != nil {
 		return err
 	}
@@ -263,7 +293,9 @@ func (p *program) save(ctx context.Context, s session, name string, current *acc
 		return err
 	}
 	if current == nil {
-		return s.store.Create(ctx, name, dir, obtained, result, p.now())
+		settings := account.DefaultSettings()
+		settings.Group = cmp.Or(group, settings.Group)
+		return s.store.Create(ctx, name, dir, obtained, result, settings, p.now())
 	}
 	// The lock lets a query that still uses the old directory end first.
 	lock, _, err := newPoller(s.home, s.store, nil).Lock(ctx, *current)
@@ -278,7 +310,10 @@ func (p *program) save(ctx context.Context, s session, name string, current *acc
 	if latest.Dir != current.Dir {
 		return errors.New("the account was changed by another command in the meantime")
 	}
-	return s.store.Replace(ctx, latest, dir, obtained, result, p.now())
+	if group == "" || latest.Auth == account.AuthOAuth {
+		group = latest.Settings.Group
+	}
+	return s.store.Replace(ctx, latest, dir, obtained, result, group, p.now())
 }
 
 func signedIn(ctx context.Context, path string) bool {
@@ -415,7 +450,7 @@ func (p *program) remove(ctx context.Context, in config.Invocation) error {
 		if err := store.Delete(ctx, a.ID); err != nil {
 			return err
 		}
-		if err := errors.Join(poller.Moved(ctx, a.Dir, ""), discard(ctx, run, poller.AccountDir(a), a.Auth == account.AuthOAuth), poller.RemoveLock(a)); err != nil {
+		if err := errors.Join(p.moved(ctx, poller, a, ""), discard(ctx, run, poller.AccountDir(a), a.Auth == account.AuthOAuth), poller.RemoveLock(a)); err != nil {
 			return fmt.Errorf("the account was removed, but not all that belongs to it: %w", err)
 		}
 		if p.json {
@@ -432,14 +467,17 @@ func (p *program) remove(ctx context.Context, in config.Invocation) error {
 	})
 }
 
-func checkName(name string) error {
+func checkName(name string) error { return checkLabel("account name", name) }
+
+// checkLabel refuses a name that a table could not show.
+func checkLabel(what, name string) error {
 	switch {
 	case strings.TrimSpace(name) != name || name == "":
-		return errors.New("the account name must not be empty or start or end with a space")
+		return fmt.Errorf("the %s must not be empty or start or end with a space", what)
 	case utf8.RuneCountInString(name) > maxNameLength:
-		return fmt.Errorf("the account name must not be longer than %d characters", maxNameLength)
+		return fmt.Errorf("the %s must not be longer than %d characters", what, maxNameLength)
 	case !utf8.ValidString(name) || strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }):
-		return errors.New("the account name contains characters that cannot be displayed")
+		return fmt.Errorf("the %s contains characters that cannot be displayed", what)
 	}
 	return nil
 }

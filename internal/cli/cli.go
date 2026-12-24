@@ -49,6 +49,7 @@ type (
 		Claude  string        `config:"claude"`
 		Timeout time.Duration `config:"timeout"`
 		Email   string        `config:"email"`
+		Group   string        `config:"group"`
 		Name    string        `config:"name"`
 		JSON    bool          `config:"json"`
 	}
@@ -79,6 +80,21 @@ type (
 		Home   string `config:"home"`
 		Claude string `config:"claude"`
 		JSON   bool   `config:"json"`
+		Group  string `config:"group"`
+	}
+	disableParams struct {
+		Home   string `config:"home"`
+		Claude string `config:"claude"`
+		JSON   bool   `config:"json"`
+	}
+	setParams struct {
+		Home      string `config:"home"`
+		JSON      bool   `config:"json"`
+		Name      string `config:"name"`
+		Switching string `config:"switching"`
+		Group     string `config:"group"`
+		Max5h     string `config:"max-5h"`
+		Max7d     string `config:"max-7d"`
 	}
 	switchParams struct {
 		Home   string `config:"home"`
@@ -111,6 +127,10 @@ func items(keys ...string) map[string]config.Item {
 		"timeout":    withEnv("timeout", "BATON_TIMEOUT", "DURATION", "longest time one query may take"),
 		"interval":   withEnv("interval", "BATON_INTERVAL", "DURATION", "time between two queries of an account, at least 5m"),
 		"log-file":   flagOnly("log-file", "PATH", "write the log to this file, which is rotated, instead of standard error"),
+		"group":      flagOnly("group", "NAME", "group of accounts that baton switches between; it never leaves one by itself"),
+		"switching":  flagOnly("switching", "MODE", "auto takes part in switching, reserve only when no auto account has quota left, off never"),
+		"max-5h":     flagOnly("max-5h", "PERCENT", "leave the account when it has used this much of its 5 hours, 1 to 100"),
+		"max-7d":     flagOnly("max-7d", "PERCENT", "leave the account when it has used this much of its 7 days, 1 to 100"),
 		"json":       flagOnly("json", "", "print JSON"),
 		"email":      flagOnly("email", "EMAIL", "fill in this email address on the sign-in page and accept no other account"),
 		"token-file": flagOnly("token-file", "PATH", "read the token from this file, - for standard input; prompts when not given"),
@@ -191,7 +211,7 @@ func (p *program) app(args []string) *config.App {
 	p.command(root, "login", p.login, config.ClientSpec{
 		Short:  "sign in to an account in the browser, adding it when it is new",
 		Params: loginParams{Claude: "claude", Timeout: defaultTimeout},
-		Items:  items("home", "claude", "timeout", "email", "json"),
+		Items:  items("home", "claude", "timeout", "email", "group", "json"),
 		Args:   name,
 	})
 	p.command(root, "add", p.add, config.ClientSpec{
@@ -212,13 +232,17 @@ func (p *program) app(args []string) *config.App {
 		Items:  items("home", "claude", "timeout", "json"),
 		Args:   []config.Arg{{Path: "name", Name: "NAME"}},
 	})
+	p.command(root, "set", p.set, config.ClientSpec{
+		Short: "decide how baton may use an account when it switches", Params: setParams{},
+		Items: items("home", "switching", "group", "max-5h", "max-7d", "json"), Args: name,
+	})
 	p.command(root, "enable", p.enable, config.ClientSpec{
 		Short:  "let baton choose the account that Claude Code uses",
-		Params: enableParams{Claude: "claude"}, Items: items("home", "claude", "json"),
+		Params: enableParams{Claude: "claude"}, Items: items("home", "claude", "group", "json"),
 	})
 	p.command(root, "disable", p.disable, config.ClientSpec{
 		Short:  "stop choosing and put the original sign-in of Claude Code back",
-		Params: enableParams{Claude: "claude"}, Items: items("home", "claude", "json"),
+		Params: disableParams{Claude: "claude"}, Items: items("home", "claude", "json"),
 	})
 	p.command(root, "switch", p.switchTo, config.ClientSpec{
 		Short:  "change the account that Claude Code uses, to the best one without a name",

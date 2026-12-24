@@ -46,7 +46,7 @@ func with(t *testing.T, q querier, names []string, test func(ctx context.Context
 	now.at.Store(1000)
 	err = h.Run(context.Background(), assembly.Log{Level: "error", Format: "text"}, func(ctx context.Context, store *account.Store) error {
 		for _, name := range names {
-			if err := store.Create(ctx, name, "dir-"+name, account.Credential{Token: "token-" + name}, result(1), now.Now()); err != nil {
+			if err := store.Create(ctx, name, "dir-"+name, account.Credential{Token: "token-" + name}, result(1), account.DefaultSettings(), now.Now()); err != nil {
 				return err
 			}
 		}
@@ -179,7 +179,7 @@ func TestConcurrentRefreshesShareOneQuery(t *testing.T) {
 func TestAResultForAReplacedTokenIsDropped(t *testing.T) {
 	with(t, nil, []string{"a"}, func(ctx context.Context, p *Poller, now *clockAt) {
 		old := get(t, ctx, p, "a")
-		if err := p.Store.Replace(ctx, old, "dir-new", account.Credential{Token: "token-new"}, result(1), now.Now()); err != nil {
+		if err := p.Store.Replace(ctx, old, "dir-new", account.Credential{Token: "token-new"}, result(1), account.DefaultGroup, now.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.Store.SaveFailure(ctx, old, account.StatusLoginRequired, "401", now.Now()); err != nil {

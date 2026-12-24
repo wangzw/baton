@@ -50,16 +50,16 @@ Run `claude` as usual. `baton` replaces Claude Code's default sign-in, so runnin
 
 After each round of queries the daemon checks the current account and switches when any of these is true:
 
-- The account has used 90% of its 5-hour quota or 95% of its 7-day quota.
+- The account has used 90% of its 5-hour quota or 95% of its 7-day quota. You can [change these limits](#settings-of-an-account) for each account.
 - Its sign-in has expired.
 - The 5-hour load of another account is at least 30 points lower.
 - The best account, as described below, has used at least 20 percentage points less of its 7-day quota and its 5-hour load is not higher.
 
-The 5-hour load is the percentage used multiplied by the part of the 5 hours that is left. An account at 80% that resets in 20 minutes has a load of about 5, and one at 40% that resets in 4 hours has a load of 32. The 90% limit applies to the percentage itself.
+The 5-hour load is the percentage used multiplied by the part of the 5 hours that is left. An account at 80% that resets in 20 minutes has a load of about 5, and one at 40% that resets in 4 hours has a load of 32. The limit applies to the percentage itself.
 
 The last two do not apply to an account you chose with `baton switch NAME`. Smaller differences are accepted, because every switch costs prompt cache.
 
-To pick the best account, `baton` looks at the 5-hour load first. It takes the accounts below both limits and leaves out those whose load is at least 30 points above the lowest one. Among the rest it picks the highest remaining 7-day quota divided by the time until that quota resets, so quota that is about to lapse is used first. If no account is below both limits, it does not switch.
+To pick the best account of the group, `baton` looks at the 5-hour load first. It takes the accounts below both limits and leaves out those whose load is at least 30 points above the lowest one. Among the rest it picks the highest remaining 7-day quota divided by the time until that quota resets, so quota that is about to lapse is used first. If no account is below both limits, it does not switch.
 
 `baton` compares percentages and does not know that plans differ in size. Only accounts registered with `baton login` take part; accounts added with a `setup-token` token do not.
 
@@ -72,6 +72,27 @@ Limitations:
 - `/status` may still show the email address of the original account. The account marked `*` in `baton list` is the one in use.
 - The format in which Claude Code stores credentials is undocumented and may change with an upgrade. `baton` stops switching when it does not recognize the format. `go test ./internal/credential` checks it against the installed `claude`.
 - Anthropic's terms do not say clearly whether rotating accounts automatically is allowed. Use only accounts that are your own.
+
+### Settings of an account
+
+`baton set` decides how an account takes part in switching:
+
+```bash
+baton set work --group company          # switch only between accounts of the same group
+baton set spare --switching reserve     # use it only when the others are used up
+baton set shared --max-7d 60            # leave it at 60% of its 7 days
+baton set old --switching off           # only query its quota
+```
+
+- `--switching` is `auto` by default. A `reserve` account is used when no `auto` account of the group is below its limits, and left as soon as one is again. An account that is `off` is never chosen by `baton`.
+- `--group` is `default` for a new account; `baton login NAME --group GROUP` puts it into another one from the start. Automatic switching never leaves a group, even when all its accounts are used up.
+- `--max-5h` and `--max-7d` are the percentages at which `baton` leaves the account, 90 and 95 by default.
+
+Use groups when accounts should not see each other's conversations, such as those of a company and your own. With several groups, `baton enable --group GROUP` says which one to begin with.
+
+`baton switch NAME` may choose any signed-in account, also one that is `reserve` or `off`, or in another group. Open sessions then send their earlier messages with that account, and automatic switching goes on in its group. The account in use cannot change its group; switch to another one first.
+
+Only one group is in use at a time, because all sessions share the default sign-in of Claude Code. A session that is open while you switch to another group moves along. To keep sessions apart completely, run them with a `CLAUDE_CONFIG_DIR` of their own.
 
 ### Letting sessions continue
 
@@ -100,6 +121,7 @@ Remote Control stops when the account changes, and it does not show the earlier 
 | `baton daemon` | Queries all accounts on a schedule |
 | `baton login NAME` | Signs in with the browser; registers the account if it is new, otherwise renews its sign-in |
 | `baton add NAME` | Verifies a token and registers the account |
+| `baton set NAME` | Decides how an account takes part in switching |
 | `baton enable` | Turns automatic switching on |
 | `baton disable` | Turns it off and restores the original sign-in |
 | `baton switch [NAME]` | Switches now, to the best account when no name is given |
@@ -120,8 +142,8 @@ Every command accepts `--json`:
 
 | Command | Standard output |
 |---|---|
-| `list`, `enable`, `disable`, `switch`, `refresh` without a name | `{"daemon_running": ..., "switching": ..., "accounts": [...]}` |
-| `login`, `add`, `set-token`, `show`, `refresh NAME` | One account; `login` writes its prompts to standard error |
+| `list`, `enable`, `disable`, `switch`, `refresh` without a name | `{"daemon_running": ..., "switching": ..., "group": ..., "accounts": [...]}` |
+| `login`, `add`, `set-token`, `set`, `show`, `refresh NAME` | One account; `login` writes its prompts to standard error |
 | `service ...` | `{"installed": ..., "enabled": ..., "running": ..., "file": "..."}` |
 | `remove` | `{"removed": "NAME"}` |
 | `version` | `{"version": "..."}` |

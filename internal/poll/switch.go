@@ -1,6 +1,7 @@
 package poll
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/vislake/speed/pkg/log"
@@ -19,12 +22,10 @@ import (
 )
 
 const (
-	// An account at one of these percentages is left for another one.
-	fiveHourLimit = 90
-	sevenDayLimit = 95
 	// An account below its limits is left for one that has used this many
-	// percentage points less, for the 5 hours as fiveHourLoad counts them. Every change costs the running conversations their
-	// prompt cache, so smaller differences are accepted.
+	// percentage points less, for the 5 hours as fiveHourLoad counts them. Every
+	// change costs the running conversations their prompt cache, so smaller
+	// differences are accepted.
 	fiveHourGap = 30
 	sevenDayGap = 20
 	// Claude Code renews an access token during its last five minutes, and a
@@ -33,6 +34,9 @@ const (
 	// sameLogin is how far two expiries of one sign-in may be apart.
 	sameLogin = time.Minute
 )
+
+// noAccount says where nothing was found.
+func noAccount(group string) error { return fmt.Errorf("%w in group %q", ErrNoAccount, group) }
 
 var (
 	ErrNoAccount  = errors.New("no signed-in account has quota left")
@@ -54,6 +58,8 @@ type state struct {
 	// Active is the Dir of the account in use. Empty means the original
 	// sign-in, which is the default one unless baton is changing it.
 	Active string `json:"active"`
+	// Group is the group of the account in use. baton never leaves it by itself.
+	Group string `json:"group"`
 	// Login identifies the default sign-in; 0 is none.
 	Login int64 `json:"login"`
 	// Pinned is set when a person chose the account by name.
@@ -61,6 +67,7 @@ type state struct {
 	// Changing is set while the default sign-in is replaced by the one of Next.
 	Changing  bool   `json:"changing"`
 	Next      string `json:"next"`
+	NextGroup string `json:"next_group"`
 	NextLogin int64  `json:"next_login"`
 }
 
@@ -110,6 +117,26 @@ func (p *Poller) ActiveDir() string {
 	return s.Active
 }
 
+// Group is the group of the account in use, or empty while switching is off.
+func (p *Poller) Group(accounts []account.Account) string {
+	s, err := p.load()
+	if err != nil || s == nil {
+		return ""
+	}
+	return s.group(accounts)
+}
+
+// group is that of the account in use. The record counts only when the account
+// is gone, because a daemon from before there were groups writes none.
+func (s *state) group(accounts []account.Account) string {
+	for _, a := range accounts {
+		if a.Dir == s.Active {
+			return a.Settings.Group
+		}
+	}
+	return cmp.Or(s.Group, account.DefaultGroup)
+}
+
 // place is where the sign-in of dir is kept while it is not in use.
 func (p *Poller) place(dir string) string {
 	if dir == "" {
@@ -149,7 +176,7 @@ func (p *Poller) settle(ctx context.Context) (*state, error) {
 	case same(login, s.NextLogin) && distance(login, s.NextLogin) < distance(login, s.Login):
 		return p.arrive(ctx, s)
 	case same(login, s.Login):
-		s.Changing, s.Next, s.NextLogin = false, "", 0
+		s.Changing, s.Next, s.NextGroup, s.NextLogin = false, "", "", 0
 		if s.Active == "" {
 			return nil, errors.Join(p.SignIns.Write(ctx, p.place(""), nil), os.Remove(p.stateFile()))
 		}
@@ -160,7 +187,8 @@ func (p *Poller) settle(ctx context.Context) (*state, error) {
 
 // change puts the sign-in of the account in directory to in use and stores the
 // one used so far in its own place. An empty directory is the original sign-in.
-func (p *Poller) change(ctx context.Context, s *state, to string) (*state, error) {
+// The state that results belongs to group.
+func (p *Poller) change(ctx context.Context, s *state, to, group string) (*state, error) {
 	current, err := p.shared(ctx, s)
 	if err != nil {
 		return s, err
@@ -177,7 +205,7 @@ func (p *Poller) change(ctx context.Context, s *state, to string) (*state, error
 			return s, err
 		}
 	}
-	s.Changing, s.Next, s.NextLogin = true, to, next.LoginExpiresAt()
+	s.Changing, s.Next, s.NextGroup, s.NextLogin = true, to, group, next.LoginExpiresAt()
 	if err := p.save(s); err != nil {
 		return s, err
 	}
@@ -191,7 +219,7 @@ func (p *Poller) change(ctx context.Context, s *state, to string) (*state, error
 // arrive records a change whose default sign-in is written and removes the copy
 // it was made from.
 func (p *Poller) arrive(ctx context.Context, s *state) (*state, error) {
-	arrived := &state{Active: s.Next, Login: s.NextLogin}
+	arrived := &state{Active: s.Next, Group: s.NextGroup, Login: s.NextLogin}
 	if arrived.Active == "" {
 		return nil, errors.Join(os.Remove(p.stateFile()), p.SignIns.Write(ctx, p.place(""), nil))
 	}
@@ -229,7 +257,7 @@ func sevenDay(a account.Account, now time.Time) float64 {
 }
 
 func exhausted(a account.Account, now time.Time) bool {
-	return fiveHour(a, now) >= fiveHourLimit || sevenDay(a, now) >= sevenDayLimit
+	return fiveHour(a, now) >= a.Settings.FiveHourLimit || sevenDay(a, now) >= a.Settings.SevenDayLimit
 }
 
 // expired reports whether the account must sign in again.
@@ -237,25 +265,36 @@ func expired(a account.Account, now time.Time) bool {
 	return a.Status == account.StatusLoginRequired || a.LoginExpiresAt != nil && now.Unix() >= *a.LoginExpiresAt
 }
 
-// candidates are the accounts that can be put in use, and the lowest
-// fiveHourLoad among them.
-func candidates(accounts []account.Account, now time.Time) (usable []account.Account, lowest float64) {
-	lowest = 100
+// candidates are the accounts of group that baton may put in use. Those in
+// reserve count only while no other one has quota left.
+func candidates(accounts []account.Account, group string, now time.Time) []account.Account {
+	usable := map[account.Switching][]account.Account{}
 	for _, a := range accounts {
-		if a.Auth == account.AuthOAuth && a.Status == account.StatusOK && !expired(a, now) && !exhausted(a, now) {
-			usable = append(usable, a)
-			lowest = min(lowest, fiveHourLoad(a, now))
+		if a.Auth == account.AuthOAuth && a.Settings.Group == group && a.Status == account.StatusOK && !expired(a, now) && !exhausted(a, now) {
+			usable[a.Settings.Switching] = append(usable[a.Settings.Switching], a)
 		}
 	}
-	return usable, lowest
+	if chosen := usable[account.SwitchingAuto]; len(chosen) > 0 {
+		return chosen
+	}
+	return usable[account.SwitchingReserve]
 }
 
-// best picks among the accounts whose fiveHourLoad is about as low as the lowest
-// one, since that window runs out first. Of those it is the
-// account with the most quota left per hour until its 7 days reset, so that
-// quota about to lapse is used first.
-func best(accounts []account.Account, now time.Time) (account.Account, bool) {
-	usable, lowest := candidates(accounts, now)
+func lowestLoad(accounts []account.Account, now time.Time) float64 {
+	lowest := 100.0
+	for _, a := range accounts {
+		lowest = min(lowest, fiveHourLoad(a, now))
+	}
+	return lowest
+}
+
+// best picks among the candidates whose fiveHourLoad is about as low as the
+// lowest one, since that window runs out first. Of those it is the account with
+// the most quota left per hour until its 7 days reset, so that quota about to
+// lapse is used first.
+func best(accounts []account.Account, group string, now time.Time) (account.Account, bool) {
+	usable := candidates(accounts, group, now)
+	lowest := lowestLoad(usable, now)
 	var chosen account.Account
 	highest := -1.0
 	for _, a := range usable {
@@ -273,14 +312,14 @@ func best(accounts []account.Account, now time.Time) (account.Account, bool) {
 	return chosen, highest >= 0
 }
 
-// decide returns the account to change to and why. An empty reason means that
-// the active one stays.
-func decide(accounts []account.Account, active string, pinned bool, now time.Time) (account.Account, string) {
-	target, ok := best(accounts, now)
-	_, lowest := candidates(accounts, now)
+// decide returns the account of group to change to and why. An empty reason
+// means that the active one stays.
+func decide(accounts []account.Account, active, group string, pinned bool, now time.Time) (account.Account, string) {
+	target, ok := best(accounts, group, now)
 	if !ok || target.Dir == active {
 		return account.Account{}, ""
 	}
+	lowest := lowestLoad(candidates(accounts, group, now), now)
 	for _, a := range accounts {
 		if a.Dir != active {
 			continue
@@ -291,6 +330,13 @@ func decide(accounts []account.Account, active string, pinned bool, now time.Tim
 		case exhausted(a, now):
 			return target, "quota nearly used up"
 		case pinned:
+		case a.Settings.Switching == account.SwitchingOff:
+			return target, "taken out of switching"
+		case a.Settings.Switching != target.Settings.Switching:
+			// An automatic account whose query failed is not left for a reserve.
+			if target.Settings.Switching == account.SwitchingAuto {
+				return target, "reserve no longer needed"
+			}
 		case fiveHourLoad(a, now)-lowest >= fiveHourGap:
 			return target, "balance of the 5 hours"
 		// A target with a higher load would soon be left again.
@@ -308,7 +354,7 @@ func (p *Poller) Rotate(ctx context.Context) error {
 		if s == nil {
 			return "", false, nil
 		}
-		target, reason := decide(accounts, s.Active, s.Pinned, p.Clock.Now())
+		target, reason := decide(accounts, s.Active, s.group(accounts), s.Pinned, p.Clock.Now())
 		if reason == "" {
 			return s.Active, s.Pinned, nil
 		}
@@ -318,21 +364,22 @@ func (p *Poller) Rotate(ctx context.Context) error {
 }
 
 // Switch puts a in use until its quota is nearly used up, or the best account
-// when a is nil.
+// of the current group when a is nil. The group of a becomes the current one.
 func (p *Poller) Switch(ctx context.Context, a *account.Account) error {
 	return p.update(ctx, func(s *state, accounts []account.Account) (string, bool, error) {
 		if s == nil {
 			return "", false, ErrNotEnabled
 		}
 		if a == nil {
-			target, ok := best(accounts, p.Clock.Now())
+			group := s.group(accounts)
+			target, ok := best(accounts, group, p.Clock.Now())
 			if !ok {
-				return "", false, ErrNoAccount
+				return "", false, noAccount(group)
 			}
 			return target.Dir, false, nil
 		}
 		if a.Auth != account.AuthOAuth {
-			return "", false, fmt.Errorf("account %q uses a token and takes no part in switching; sign in with baton login %q first", a.Name, a.Name)
+			return "", false, takesNoPart(*a)
 		}
 		if expired(*a, p.Clock.Now()) {
 			return "", false, fmt.Errorf("account %q must sign in again first, with baton login %q", a.Name, a.Name)
@@ -374,31 +421,63 @@ func (p *Poller) abandon(ctx context.Context) error {
 	return errors.Join(p.SignIns.Write(ctx, p.place(""), nil), os.Remove(p.stateFile()))
 }
 
-// Enable keeps the default sign-in as the original and puts the best account in
-// use.
-func (p *Poller) Enable(ctx context.Context) error {
+// startGroup is the group that switching begins with: the only one with accounts
+// that take part, unless one is named.
+func startGroup(accounts []account.Account, named string) (string, error) {
+	var groups []string
+	for _, a := range accounts {
+		if a.Auth == account.AuthOAuth && a.Settings.Switching != account.SwitchingOff && !slices.Contains(groups, a.Settings.Group) {
+			groups = append(groups, a.Settings.Group)
+		}
+	}
+	slices.Sort(groups)
+	switch {
+	case named != "" && slices.Contains(groups, named):
+		return named, nil
+	case named != "":
+		return "", fmt.Errorf("group %q has no signed-in account that takes part in switching", named)
+	case len(groups) > 1:
+		return "", fmt.Errorf("there are several groups of accounts (%s); say which one to begin with, with --group", strings.Join(groups, ", "))
+	case len(groups) == 1:
+		return groups[0], nil
+	}
+	return account.DefaultGroup, nil
+}
+
+// Enable keeps the default sign-in as the original and puts the best account of
+// group in use. The group may be empty when there is only one.
+func (p *Poller) Enable(ctx context.Context, group string) error {
 	lock, err := p.lockSwitch(ctx)
 	if err != nil {
 		return err
 	}
 	defer lock.Release()
+	accounts, err := p.Store.List(ctx)
+	if err != nil {
+		return err
+	}
 	s, err := p.settle(ctx)
 	if err == nil && s != nil {
 		_, err = p.shared(ctx, s)
+		current := s.group(accounts)
 		if err == nil {
+			if group != "" && group != current {
+				return fmt.Errorf("switching is already on for group %q; run baton switch with an account of group %q to change", current, group)
+			}
 			return nil
 		}
+		group = cmp.Or(group, current)
 	}
 	if err != nil && !errors.Is(err, errForeign) {
 		return err
 	}
-	accounts, listErr := p.Store.List(ctx)
-	if listErr != nil {
-		return listErr
+	group, groupErr := startGroup(accounts, group)
+	if groupErr != nil {
+		return groupErr
 	}
-	target, ok := best(accounts, p.Clock.Now())
+	target, ok := best(accounts, group, p.Clock.Now())
 	if !ok {
-		return ErrNoAccount
+		return noAccount(group)
 	}
 	if err != nil {
 		if err := p.abandon(ctx); err != nil {
@@ -412,39 +491,79 @@ func (p *Poller) Enable(ctx context.Context) error {
 	if left := current.AccessExpiresAt().Sub(p.Clock.Now()); current != nil && left > 0 && left < renewalMargin {
 		return errRenewing
 	}
-	_, err = p.change(ctx, &state{Login: current.LoginExpiresAt()}, target.Dir)
+	_, err = p.change(ctx, &state{Login: current.LoginExpiresAt()}, target.Dir, group)
 	return err
 }
 
-// Moved puts the sign-in in directory to in use when the one of directory from
-// is, because the account signed in again. An empty to means that the account
-// takes no part any more. The sign-in of from is in its own directory after.
-func (p *Poller) Moved(ctx context.Context, from, to string) error {
+// Moved puts the sign-in in directory to in use when the one of from is,
+// because the account signed in again. An empty to means that the account takes
+// no part any more. The sign-in of from is in its own directory after.
+func (p *Poller) Moved(ctx context.Context, from account.Account, to string) error {
 	lock, err := p.lockSwitch(ctx)
 	if err != nil {
 		return err
 	}
 	defer lock.Release()
 	s, err := p.settle(ctx)
-	if err != nil || s == nil || s.Active != from {
+	if err != nil || s == nil || s.Active != from.Dir {
 		return err
 	}
+	pinned := s.Pinned && to != ""
 	if to == "" {
 		accounts, err := p.Store.List(ctx)
 		if err != nil {
 			return err
 		}
-		// Without another account the original sign-in returns.
-		if target, ok := best(accounts, p.Clock.Now()); ok && target.Dir != from {
+		// Without another account of the group the original sign-in returns.
+		if target, ok := best(accounts, from.Settings.Group, p.Clock.Now()); ok && target.Dir != from.Dir {
 			to = target.Dir
 		}
 	}
-	pinned := s.Pinned
-	if s, err = p.change(ctx, s, to); err == nil && s != nil && pinned {
+	if s, err = p.change(ctx, s, to, from.Settings.Group); err == nil && s != nil && pinned {
 		s.Pinned = true
 		err = p.save(s)
 	}
 	return err
+}
+
+// Configure applies change to the settings of the named account. The account in
+// use cannot change its group, because baton would then go on in the new one.
+func (p *Poller) Configure(ctx context.Context, name string, change func(*account.Settings)) error {
+	lock, err := p.lockSwitch(ctx)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	a, err := p.Store.Get(ctx, name)
+	if err != nil {
+		return err
+	}
+	if a.Auth != account.AuthOAuth {
+		return takesNoPart(a)
+	}
+	s, err := p.settle(ctx)
+	if err != nil && !errors.Is(err, errForeign) {
+		return err
+	}
+	settings := a.Settings
+	change(&settings)
+	inUse := s != nil && s.Active == a.Dir
+	if inUse && settings.Group != a.Settings.Group {
+		return fmt.Errorf("account %q is in use; change to another account with baton switch before you move it to group %q", a.Name, settings.Group)
+	}
+	if err := p.Store.Configure(ctx, a.ID, settings); err != nil {
+		return err
+	}
+	// Someone who takes the account back or saves it no longer wants it in use.
+	if inUse && s.Pinned && settings.Switching != account.SwitchingAuto && settings.Switching != a.Settings.Switching {
+		s.Pinned = false
+		return p.save(s)
+	}
+	return nil
+}
+
+func takesNoPart(a account.Account) error {
+	return fmt.Errorf("account %q uses a token and takes no part in switching; sign in with baton login %q first", a.Name, a.Name)
 }
 
 func (p *Poller) lockSwitch(ctx context.Context) (*filelock.Lock, error) {
@@ -502,7 +621,13 @@ func (p *Poller) tryUpdate(ctx context.Context, choose func(*state, []account.Ac
 				}
 			}
 		}
-		if s, err = p.change(ctx, s, dir); err != nil || s == nil {
+		group := ""
+		for _, a := range accounts {
+			if a.Dir == dir {
+				group = a.Settings.Group
+			}
+		}
+		if s, err = p.change(ctx, s, dir, group); err != nil || s == nil {
 			return nil, err
 		}
 	}

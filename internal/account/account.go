@@ -37,6 +37,36 @@ const (
 	AuthOAuth Auth = "oauth"
 )
 
+// Switching is how an account takes part in automatic switching.
+type Switching string
+
+const (
+	// SwitchingAuto takes part.
+	SwitchingAuto Switching = "auto"
+	// SwitchingReserve is used only while no automatic account has quota left.
+	SwitchingReserve Switching = "reserve"
+	// SwitchingOff is never chosen by baton.
+	SwitchingOff Switching = "off"
+)
+
+// DefaultGroup is the group of an account that was given none.
+const DefaultGroup = "default"
+
+// Settings are what a person decides about the use of an account.
+type Settings struct {
+	Switching Switching
+	// Group names the accounts that baton may switch between.
+	Group string `gorm:"column:group_name"`
+	// An account is left when it has used these percentages.
+	FiveHourLimit float64
+	SevenDayLimit float64
+}
+
+// DefaultSettings are the settings of a new account.
+func DefaultSettings() Settings {
+	return Settings{Switching: SwitchingAuto, Group: DefaultGroup, FiveHourLimit: 90, SevenDayLimit: 95}
+}
+
 var (
 	ErrNotFound  = errors.New("account not found")
 	ErrNameTaken = errors.New("account name already exists")
@@ -71,6 +101,7 @@ type Account struct {
 	FiveHourResetsAt *int64
 	SevenDayUsed     *float64
 	SevenDayResetsAt *int64
+	Settings         Settings `gorm:"embedded"`
 }
 
 // TableName names the table for GORM.
@@ -175,17 +206,18 @@ func (s *Store) CheckAvailable(ctx context.Context, c Credential, except string)
 }
 
 // Create saves a new account together with its first quota.
-func (s *Store) Create(ctx context.Context, name, dir string, c Credential, result quota.Result, now time.Time) error {
+func (s *Store) Create(ctx context.Context, name, dir string, c Credential, result quota.Result, settings Settings, now time.Time) error {
 	row := s.row(dir, c, result, now)
-	row.Name = name
+	row.Name, row.Settings = name, settings
 	return s.explain(ctx, s.session(ctx).Create(&row).Error, c, name)
 }
 
 // Replace gives an account another credential and directory, together with the
-// quota read with them.
-func (s *Store) Replace(ctx context.Context, a Account, dir string, c Credential, result quota.Result, now time.Time) error {
+// quota read with them. It moves to group.
+func (s *Store) Replace(ctx context.Context, a Account, dir string, c Credential, result quota.Result, group string, now time.Time) error {
 	row := s.row(dir, c, result, now)
-	update := s.session(ctx).Model(&Account{ID: a.ID}).Select("*").Omit("ID", "Name").Updates(row)
+	row.Settings.Group = group
+	update := s.session(ctx).Model(&Account{ID: a.ID}).Select("*").Omit("ID", "Name", "Switching", "FiveHourLimit", "SevenDayLimit").Updates(row)
 	if update.Error == nil && update.RowsAffected == 0 {
 		return ErrNotFound
 	}
@@ -230,6 +262,18 @@ func (s *Store) update(ctx context.Context, queried Account, changes map[string]
 	return s.session(ctx).Model(&Account{}).
 		Where("id = ? AND token_index = ? AND dir = ?", queried.ID, queried.TokenIndex, queried.Dir).
 		Updates(changes).Error
+}
+
+// Configure changes the settings of an account.
+func (s *Store) Configure(ctx context.Context, id int64, settings Settings) error {
+	update := s.session(ctx).Model(&Account{}).Where("id = ?", id).Updates(map[string]any{
+		"switching": settings.Switching, "group_name": settings.Group,
+		"five_hour_limit": settings.FiveHourLimit, "seven_day_limit": settings.SevenDayLimit,
+	})
+	if update.Error == nil && update.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return update.Error
 }
 
 // Delete removes an account.

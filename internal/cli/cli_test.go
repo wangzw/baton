@@ -50,7 +50,7 @@ case "$1 $2" in
 	printf '{"claudeAiOauth":{"accessToken":"%%s","expiresAt":4102444800000,"refreshTokenExpiresAt":%%s}}' "$answer" "$(printf %%s "$answer" | cksum | sed 's/ .*/000/')" > "$who"; exit;;
 "auth status")
 	[ -f "$who" ] || { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; }
-	printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%%s","orgId":"o1","orgName":"Org","subscriptionType":"team","loginExpiresAt":"2099-01-23T06:18:26.763Z"}' "$(email)"; exit;;
+	printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%%s","orgId":"o1","orgName":"%%s","subscriptionType":"team","loginExpiresAt":"2099-01-23T06:18:26.763Z"}' "$(email)" "$(email | grep -q @work && echo Work || echo Org)"; exit;;
 "auth logout") echo "$(email)" >> "%[1]s/logouts"; rm "$who"; exit;;
 esac
 if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
@@ -809,6 +809,117 @@ func TestServiceLeavesAnotherDaemonAlone(t *testing.T) {
 	}
 }
 
+func TestAccountSettings(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must(goodToken, "add", "--token-file", "-", "token")
+	f.must("a@x.test\n", "login", "a")
+	if got := f.must("b@work.test\n", "login", "b"); !strings.Contains(got.stderr, "different organizations") {
+		t.Errorf("login does not tell that conversations are shared: %s", got.stderr)
+	}
+	if got := f.must("", "set", "b", "--group", "company"); strings.Contains(got.stderr, "different organizations") {
+		t.Errorf("set warns about a group of one: %s", got.stderr)
+	}
+	if got := f.must("c@work.test\n", "login", "--group", "company", "c"); strings.Contains(got.stderr, "different organizations") {
+		t.Errorf("login warns about one organization: %s", got.stderr)
+	}
+	f.refused("in group \"company\" already", "", "login", "--group", "other", "b")
+
+	f.refused("nothing to change", "", "set", "a")
+	f.refused("must be auto, reserve or off", "", "set", "a", "--switching", "maybe")
+	for _, value := range []string{"0", "101", "x", "1.5"} {
+		f.refused("whole number from 1 to 100", "", "set", "a", "--max-7d", value)
+	}
+	f.refused("the group must not be empty", "", "set", "a", "--group", " x")
+	f.refused("uses a token", "", "set", "token", "--switching", "off")
+	f.refused("account not found", "", "set", "missing", "--switching", "off")
+
+	var shown view
+	read := func(name string) view {
+		t.Helper()
+		shown = view{}
+		if err := json.Unmarshal([]byte(f.must("", "show", "--json", name).stdout), &shown); err != nil {
+			t.Fatal(err)
+		}
+		return shown
+	}
+	f.must("", "set", "c", "--switching", "reserve", "--max-5h", "70", "--max-7d", "60%")
+	check := func() {
+		t.Helper()
+		if v := read("c"); *v.Switching != "reserve" || *v.Group != "company" || *v.FiveHourLimit != 70 || *v.SevenDayLimit != 60 {
+			t.Errorf("settings of c = %s %s %v %v", *v.Switching, *v.Group, *v.FiveHourLimit, *v.SevenDayLimit)
+		}
+	}
+	check()
+	f.must("c@work.test\n", "login", "c")
+	check()
+	if v := read("token"); v.Switching != nil || v.Group != nil {
+		t.Errorf("a token account has settings: %+v", v)
+	}
+	if got := f.must("", "show", "c"); !strings.Contains(got.stdout, "70% of the 5 hours, 60% of the 7 days") {
+		t.Errorf("show: %s", got.stdout)
+	}
+
+	f.refused("several groups of accounts (company, default)", "", "enable")
+	f.uses("own@x.test")
+	f.must("", "enable", "--group", "company")
+	f.uses("b@work.test")
+	var all listing
+	if err := json.Unmarshal([]byte(f.must("", "list", "--json").stdout), &all); err != nil {
+		t.Fatal(err)
+	}
+	if !all.Switching || all.Group == nil || *all.Group != "company" {
+		t.Errorf("listing = %+v", all)
+	}
+	f.refused("is in use", "", "set", "b", "--group", "default")
+	if got := f.must("", "set", "b", "--switching", "off"); !strings.Contains(got.stderr, "uses b now") {
+		t.Errorf("set does not tell that b is in use: %s", got.stderr)
+	}
+	f.must("", "switch")
+	f.uses("c@work.test")
+	if got := f.must("", "switch", "a"); !strings.Contains(got.stderr, `within group "default"`) {
+		t.Errorf("switch does not tell about the other group: %s", got.stderr)
+	}
+	f.uses("a@x.test")
+	// No account of its group is left, and baton does not take one of another.
+	if got := f.must("", "remove", "a"); !strings.Contains(got.stderr, "switching is off") {
+		t.Errorf("remove does not tell that switching is off: %s", got.stderr)
+	}
+	f.uses("own@x.test")
+}
+
+// Accounts registered before there were settings behave as before.
+func TestSettingsOfAnOlderDatabase(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("b@x.test\n", "login", "b")
+	f.must("", "enable")
+	f.must("", "switch", "a")
+	stateFile := filepath.Join(f.home, "active.json")
+	content, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(content, &state); err != nil {
+		t.Fatal(err)
+	}
+	delete(state, "group")
+	delete(state, "next_group")
+	if content, err = json.Marshal(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateFile, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.must("", "list", "--json"); !strings.Contains(got.stdout, `"group": "default"`) {
+		t.Errorf("list: %s", got.stdout)
+	}
+	f.must("", "remove", "a")
+	f.uses("b@x.test")
+}
+
 func TestEnableTellsAboutTheAccountDialog(t *testing.T) {
 	f := newFixture(t)
 	t.Setenv(accountDialogVariable, "")
@@ -848,6 +959,69 @@ func TestEnableTellsAboutTheAccountDialog(t *testing.T) {
 	}
 }
 
+// inUse is the record of the account in use.
+func (f fixture) inUse() (state struct {
+	Active, Group string
+	Pinned        bool
+}) {
+	f.t.Helper()
+	content, err := os.ReadFile(filepath.Join(f.home, "active.json"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := json.Unmarshal(content, &state); err != nil {
+		f.t.Fatal(err)
+	}
+	return state
+}
+
+func TestADaemonThatCannotStartLimitsItsErrors(t *testing.T) {
+	f := newFixture(t)
+	f.must("", "list")
+	errorFile := filepath.Join(f.home, "daemon-errors.log")
+	if err := os.WriteFile(errorFile, make([]byte, 1<<20+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.refused("not found; set its path", "", "daemon", "--claude", "no-such-claude")
+	if info, err := os.Stat(errorFile); err != nil || info.Size() != 0 {
+		t.Errorf("the error file was not emptied: %v, %v", info.Size(), err)
+	}
+}
+
+// A daemon from before there were groups writes a record without one.
+func TestTheGroupIsThatOfTheAccountInUse(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("b@x.test\n", "login", "--group", "company", "b")
+	f.must("", "enable", "--group", "company")
+	stateFile := filepath.Join(f.home, "active.json")
+	content, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(string(content), `"group":"company"`, `"unknown":0`, 1)
+	if old == string(content) {
+		t.Fatalf("the record has no group: %s", content)
+	}
+	write := func() {
+		t.Helper()
+		if err := os.WriteFile(stateFile, []byte(old), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	if got := f.must("", "list", "--json"); !strings.Contains(got.stdout, `"group": "company",
+  "accounts"`) {
+		t.Errorf("list: %s", got.stdout)
+	}
+	f.must("", "switch")
+	f.uses("b@x.test")
+	write()
+	f.must("", "remove", "b")
+	f.uses("own@x.test")
+}
+
 func TestServiceStatusWithoutADesktopSession(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("only launchd has a domain for the desktop session")
@@ -864,15 +1038,62 @@ func TestServiceStatusWithoutADesktopSession(t *testing.T) {
 	}
 }
 
-func TestADaemonThatCannotStartLimitsItsErrors(t *testing.T) {
+func TestATokenAccountSignsInToAGroup(t *testing.T) {
 	f := newFixture(t)
-	f.must("", "list")
-	errorFile := filepath.Join(f.home, "daemon-errors.log")
-	if err := os.WriteFile(errorFile, make([]byte, 1<<20+1), 0o600); err != nil {
-		t.Fatal(err)
+	f.must(goodToken, "add", "--token-file", "-", "work")
+	f.must("w@work.test\n", "login", "--group", "company", "work")
+	if got := f.must("", "show", "--json", "work"); !strings.Contains(got.stdout, `"group": "company"`) {
+		t.Errorf("show: %s", got.stdout)
 	}
-	f.refused("not found; set its path", "", "daemon", "--claude", "no-such-claude")
-	if info, err := os.Stat(errorFile); err != nil || info.Size() != 0 {
-		t.Errorf("the error file was not emptied: %v, %v", info.Size(), err)
+}
+
+func TestASuccessorIsNotPinned(t *testing.T) {
+	for _, args := range [][]string{{"remove", "a"}, {"set-token", "--token-file", "-", "a"}} {
+		f := newFixture(t)
+		f.setDefault("own@x.test", 3_000_000_000_000)
+		f.must("a@x.test\n", "login", "a")
+		f.must("b@x.test\n", "login", "b")
+		f.must("", "enable")
+		f.must("", "switch", "a")
+		// Signing in again keeps the choice.
+		f.must("a@x.test\n", "login", "a")
+		if !f.inUse().Pinned {
+			t.Error("signing in again ended the choice of the account")
+		}
+		f.must(goodToken, args...)
+		f.uses("b@x.test")
+		if f.inUse().Pinned {
+			t.Errorf("%s: the successor counts as chosen by name", args[0])
+		}
 	}
+}
+
+func TestAChosenAccountBecomesAReserve(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("b@x.test\n", "login", "b")
+	f.must("", "enable")
+	f.must("", "switch", "a")
+	f.must("", "set", "a", "--max-5h", "80")
+	if !f.inUse().Pinned {
+		t.Error("changing a limit ended the choice of the account")
+	}
+	if got := f.must("", "set", "a", "--switching", "reserve"); !strings.Contains(got.stderr, "uses a now") {
+		t.Errorf("set does not tell that a is in use: %s", got.stderr)
+	}
+	if f.inUse().Pinned {
+		t.Error("an account put in reserve still counts as chosen by name")
+	}
+}
+
+func TestSetTokenTellsThatSwitchingIsOff(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("", "enable")
+	if got := f.must(goodToken, "set-token", "--token-file", "-", "a"); !strings.Contains(got.stderr, "switching is off") {
+		t.Errorf("set-token does not tell that switching is off: %s", got.stderr)
+	}
+	f.uses("own@x.test")
 }

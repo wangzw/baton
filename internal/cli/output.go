@@ -21,8 +21,10 @@ const expiryWarning = 14 * 24 * time.Hour
 type listing struct {
 	DaemonRunning bool `json:"daemon_running"`
 	// Switching says whether baton chooses the account Claude Code uses.
-	Switching bool   `json:"switching"`
-	Accounts  []view `json:"accounts"`
+	Switching bool `json:"switching"`
+	// Group is the group that baton switches within, while switching is on.
+	Group    *string `json:"group"`
+	Accounts []view  `json:"accounts"`
 }
 
 // view is one account as show --json prints it.
@@ -39,6 +41,11 @@ type view struct {
 	AttemptedAt time.Time `json:"attempted_at"`
 
 	Auth account.Auth `json:"auth"`
+	// These are null for an account with a token, which takes no part.
+	Switching     *account.Switching `json:"switching"`
+	Group         *string            `json:"group"`
+	FiveHourLimit *float64           `json:"five_hour_limit"`
+	SevenDayLimit *float64           `json:"seven_day_limit"`
 	// These are known only for an account signed in with OAuth.
 	Email          *string    `json:"email"`
 	Organization   *string    `json:"organization"`
@@ -94,6 +101,8 @@ func viewOf(a account.Account, now time.Time) view {
 		return v
 	}
 	v.SignedInAt, v.Email = &set, &a.Email
+	v.Switching, v.Group = &a.Settings.Switching, &a.Settings.Group
+	v.FiveHourLimit, v.SevenDayLimit = &a.Settings.FiveHourLimit, &a.Settings.SevenDayLimit
 	if a.Organization != "" {
 		v.Organization = &a.Organization
 	}
@@ -131,7 +140,11 @@ func (p *program) printAll(ctx context.Context, h assembly.Home, store *account.
 		return err
 	}
 	if p.json {
-		return writeJSON(p.stdout, listing{DaemonRunning: h.DaemonRunning(), Switching: newPoller(h, nil, nil).Enabled(), Accounts: p.views(h, accounts)})
+		all := listing{DaemonRunning: h.DaemonRunning(), Accounts: p.views(h, accounts)}
+		if group := newPoller(h, nil, nil).Group(accounts); group != "" {
+			all.Switching, all.Group = true, &group
+		}
+		return writeJSON(p.stdout, all)
 	}
 	if len(accounts) == 0 {
 		_, err = fmt.Fprintln(p.stdout, "No accounts yet. Add one with: baton login NAME")
@@ -153,14 +166,18 @@ func (p *program) printNamed(ctx context.Context, h assembly.Home, store *accoun
 
 func (p *program) printTable(h assembly.Home, all []view) error {
 	now := p.now()
-	rows := [][]string{{"", "NAME", "5H", "RESETS", "7D", "RESETS", "STATUS", "UPDATED"}}
+	rows := [][]string{{"", "NAME", "GROUP", "SWITCHING", "5H", "RESETS", "7D", "RESETS", "STATUS", "UPDATED"}}
 	for _, v := range all {
 		mark := ""
 		if v.Active {
 			mark = "*"
 		}
+		group, switching := "-", "-"
+		if v.Group != nil {
+			group, switching = *v.Group, string(*v.Switching)
+		}
 		rows = append(rows, []string{
-			mark, v.Name, usedText(v.FiveHour), resetText(v.FiveHour, now),
+			mark, v.Name, group, switching, usedText(v.FiveHour), resetText(v.FiveHour, now),
 			usedText(v.SevenDay), resetText(v.SevenDay, now), statusText(v), agoText(v.FetchedAt, now),
 		})
 	}
@@ -206,7 +223,9 @@ func (p *program) printDetail(v view) error {
 			expires = stamp(*v.LoginExpiresAt)
 		}
 		rows = append(rows, []string{"Email", text(v.Email)}, []string{"Organization", text(v.Organization)},
-			[]string{"Plan", text(v.Plan)}, []string{"Signed in", stamp(*v.SignedInAt)}, []string{"Sign-in expires by", expires})
+			[]string{"Plan", text(v.Plan)}, []string{"Signed in", stamp(*v.SignedInAt)}, []string{"Sign-in expires by", expires},
+			[]string{"Switching", string(*v.Switching)}, []string{"Group", *v.Group},
+			[]string{"Left at", percentText(*v.FiveHourLimit) + " of the 5 hours, " + percentText(*v.SevenDayLimit) + " of the 7 days"})
 	}
 	if v.Error != nil {
 		rows = append(rows, []string{"Last error", *v.Error})
@@ -234,7 +253,11 @@ func usedText(w *windowView) string {
 	case w.Reset:
 		return "reset"
 	}
-	return strconv.FormatFloat(*w.UsedPercentage, 'f', -1, 64) + "%"
+	return percentText(*w.UsedPercentage)
+}
+
+func percentText(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64) + "%"
 }
 
 func resetText(w *windowView, now time.Time) string {

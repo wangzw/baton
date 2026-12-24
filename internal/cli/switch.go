@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/vislake/speed/pkg/config"
@@ -25,7 +29,7 @@ func (p *program) enable(ctx context.Context, in config.Invocation) error {
 	}
 	p.json = params.JSON
 	err := p.change(ctx, params.Home, params.Claude, func(ctx context.Context, poller *poll.Poller) error {
-		return poller.Enable(ctx)
+		return poller.Enable(ctx, params.Group)
 	})
 	if err == nil && !accountDialogOff() {
 		p.note(`note: Claude Code stops a running session when its account changes, until you answer.
@@ -35,6 +39,109 @@ Their earlier messages are then sent with the new account, and the administrator
 of its organization may be able to read them.`, accountDialogVariable)
 	}
 	return err
+}
+
+func (p *program) set(ctx context.Context, in config.Invocation) error {
+	var params setParams
+	if err := in.Decode(&params); err != nil {
+		return err
+	}
+	p.json = params.JSON
+	change, err := settingsChange(params)
+	if err != nil {
+		return err
+	}
+	h, err := assembly.Open(params.Home)
+	if err != nil {
+		return err
+	}
+	return h.Run(ctx, commandLog, func(ctx context.Context, store *account.Store) error {
+		poller := newPoller(h, store, nil)
+		before, err := store.Get(ctx, params.Name)
+		if err != nil {
+			return err
+		}
+		if err := poller.Configure(ctx, params.Name, change); err != nil {
+			return err
+		}
+		a, err := store.Get(ctx, params.Name)
+		if err != nil {
+			return err
+		}
+		if a.Settings.Switching != account.SwitchingAuto && a.Settings.Switching != before.Settings.Switching && poller.ActiveDir() == a.Dir {
+			which := "another account"
+			if a.Settings.Switching == account.SwitchingReserve {
+				which = "an auto account"
+			}
+			p.note("note: Claude Code uses %s now; the daemon leaves it when %s of group %q has quota left", a.Name, which, a.Settings.Group)
+		}
+		if params.Group != "" {
+			if err := p.noteShared(ctx, store, a); err != nil {
+				return err
+			}
+		}
+		return p.printNamed(ctx, h, store, params.Name)
+	})
+}
+
+// settingsChange checks the options of set and returns what they change.
+func settingsChange(params setParams) (func(*account.Settings), error) {
+	mode := account.Switching(params.Switching)
+	switch mode {
+	case "", account.SwitchingAuto, account.SwitchingReserve, account.SwitchingOff:
+	default:
+		return nil, errors.New("--switching must be auto, reserve or off")
+	}
+	if params.Group != "" {
+		if err := checkLabel("group", params.Group); err != nil {
+			return nil, err
+		}
+	}
+	limit := func(option, text string) (float64, error) {
+		if text == "" {
+			return 0, nil
+		}
+		value, err := strconv.Atoi(strings.TrimSuffix(text, "%"))
+		if err != nil || value < 1 || value > 100 {
+			return 0, fmt.Errorf("%s must be a whole number from 1 to 100", option)
+		}
+		return float64(value), nil
+	}
+	five, err := limit("--max-5h", params.Max5h)
+	if err != nil {
+		return nil, err
+	}
+	seven, err := limit("--max-7d", params.Max7d)
+	if err != nil {
+		return nil, err
+	}
+	if mode == "" && params.Group == "" && five == 0 && seven == 0 {
+		return nil, errors.New("nothing to change; give --switching, --group, --max-5h or --max-7d")
+	}
+	return func(s *account.Settings) {
+		s.Switching = cmp.Or(mode, s.Switching)
+		s.Group = cmp.Or(params.Group, s.Group)
+		s.FiveHourLimit = cmp.Or(five, s.FiveHourLimit)
+		s.SevenDayLimit = cmp.Or(seven, s.SevenDayLimit)
+	}, nil
+}
+
+// noteShared tells when baton may switch between a and an account of another
+// organization, because a session then takes its conversation along.
+func (p *program) noteShared(ctx context.Context, store *account.Store, a account.Account) error {
+	accounts, err := store.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, other := range accounts {
+		if other.ID != a.ID && other.Auth == account.AuthOAuth && other.Settings.Group == a.Settings.Group && other.Organization != a.Organization {
+			p.note(`note: group %q has accounts of different organizations, such as %s and %s. A session that
+is switched sends its earlier messages with the new account. To keep them apart, run
+  baton set %s --group OTHER`, a.Settings.Group, a.Name, other.Name, strconv.Quote(a.Name))
+			return nil
+		}
+	}
+	return nil
 }
 
 // accountDialogOff reads the user settings, which apply to every session, and
@@ -60,7 +167,7 @@ func accountDialogOff() bool {
 }
 
 func (p *program) disable(ctx context.Context, in config.Invocation) error {
-	var params enableParams
+	var params disableParams
 	if err := in.Decode(&params); err != nil {
 		return err
 	}
@@ -84,7 +191,18 @@ func (p *program) switchTo(ctx context.Context, in config.Invocation) error {
 		if err != nil {
 			return err
 		}
-		return poller.Switch(ctx, &a)
+		accounts, err := poller.Store.List(ctx)
+		if err != nil {
+			return err
+		}
+		before := poller.Group(accounts)
+		if err := poller.Switch(ctx, &a); err != nil {
+			return err
+		}
+		if after := poller.Group(accounts); after != before {
+			p.note("note: baton now switches within group %q; open sessions send their earlier messages with account %q", after, a.Name)
+		}
+		return nil
 	})
 }
 
