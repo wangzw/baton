@@ -67,7 +67,7 @@ func (p *program) installService(ctx context.Context, in config.Invocation) erro
 	if runtime.GOOS == "linux" {
 		p.note("note: the service ends when you log out; run loginctl enable-linger to keep it")
 	}
-	return p.printService("Installed and started the service: %s\n", true, true)
+	return p.printService("Installed and started the service: %s\n", serviceState{Installed: true, Enabled: true, Running: true})
 }
 
 func serviceLog(h assembly.Home) string { return filepath.Join(string(h), "daemon.log") }
@@ -110,7 +110,43 @@ func (p *program) startService(ctx context.Context, in config.Invocation) error 
 	if err := awaitDaemon(ctx, h); err != nil {
 		return err
 	}
-	return p.printService("The service is running: %s\n", true, true)
+	enabled, err := service.Enabled(ctx)
+	if err != nil {
+		return err
+	}
+	return p.printService("The service is running: %s\n", serviceState{Installed: true, Enabled: enabled, Running: true})
+}
+
+func (p *program) enableService(ctx context.Context, in config.Invocation) error {
+	return p.setServiceEnabled(ctx, in, true)
+}
+
+func (p *program) disableService(ctx context.Context, in config.Invocation) error {
+	return p.setServiceEnabled(ctx, in, false)
+}
+
+func (p *program) setServiceEnabled(ctx context.Context, in config.Invocation, enabled bool) error {
+	if _, err := p.serviceHome(in); err != nil {
+		return err
+	}
+	if err := service.SetEnabled(ctx, enabled); err != nil {
+		return err
+	}
+	running, err := service.Running(ctx)
+	if err != nil {
+		return err
+	}
+	format := "The service no longer starts at login: %s\n"
+	switch {
+	case enabled:
+		format = "The service starts at login: %s\n"
+		if !running {
+			p.note("note: it is not running now; run baton service start to start it")
+		}
+	case running:
+		p.note("note: it is still running; run baton service stop to stop it")
+	}
+	return p.printService(format, serviceState{Installed: true, Enabled: enabled, Running: running})
 }
 
 func (p *program) stopService(ctx context.Context, in config.Invocation) error {
@@ -121,8 +157,16 @@ func (p *program) stopService(ctx context.Context, in config.Invocation) error {
 	if err := service.Stop(ctx); err != nil {
 		return err
 	}
+	enabled, err := service.Enabled(ctx)
+	if err != nil {
+		return err
+	}
 	p.noteStillSwitched(h)
-	return p.printService("Stopped the service until the next login: %s\n", true, false)
+	format := "Stopped the service: %s\n"
+	if enabled {
+		format = "Stopped the service until the next login: %s\n"
+	}
+	return p.printService(format, serviceState{Installed: true, Enabled: enabled})
 }
 
 func (p *program) serviceStatus(ctx context.Context, in config.Invocation) error {
@@ -137,14 +181,24 @@ func (p *program) serviceStatus(ctx context.Context, in config.Invocation) error
 	if !running && h.DaemonRunning() {
 		p.note("note: a daemon is running outside the service")
 	}
-	installed := service.Installed()
-	format := "The service is not installed; its file would be %s\n"
-	if running {
-		format = "The service is running: %s\n"
-	} else if installed {
-		format = "The service is installed, but not running: %s\n"
+	enabled, err := service.Enabled(ctx)
+	if err != nil {
+		return err
 	}
-	return p.printService(format, installed, running)
+	state := serviceState{Installed: service.Installed(), Enabled: enabled, Running: running}
+	format := "The service is not installed; its file would be %s\n"
+	if state.Installed {
+		format = "The service is stopped"
+		if running {
+			format = "The service is running"
+		}
+		if enabled {
+			format += " and starts at login: %s\n"
+		} else {
+			format += " and does not start at login: %s\n"
+		}
+	}
+	return p.printService(format, state)
 }
 
 func (p *program) serviceHome(in config.Invocation) (assembly.Home, error) {
@@ -184,20 +238,24 @@ func (p *program) uninstallService(ctx context.Context, in config.Invocation) er
 		return err
 	}
 	p.noteStillSwitched(h)
-	return p.printService("Stopped and removed the service: %s\n", false, false)
+	return p.printService("Stopped and removed the service: %s\n", serviceState{})
 }
 
-func (p *program) printService(format string, installed, running bool) error {
+type serviceState struct {
+	Installed bool   `json:"installed"`
+	Enabled   bool   `json:"enabled"`
+	Running   bool   `json:"running"`
+	File      string `json:"file"`
+}
+
+func (p *program) printService(format string, state serviceState) error {
 	path, err := service.Path()
 	if err != nil {
 		return err
 	}
 	if p.json {
-		return writeJSON(p.stdout, struct {
-			Installed bool   `json:"installed"`
-			Running   bool   `json:"running"`
-			File      string `json:"file"`
-		}{installed, running, path})
+		state.File = path
+		return writeJSON(p.stdout, state)
 	}
 	_, err = fmt.Fprintf(p.stdout, format, path)
 	return err

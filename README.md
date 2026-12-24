@@ -105,8 +105,10 @@ Remote Control stops when the account changes, and it does not show the earlier 
 | `baton switch [NAME]` | Switches now, to the best account when no name is given |
 | `baton service install` | Installs the daemon as a service and starts it, or updates an installed one |
 | `baton service start` | Starts the installed service with the options it was installed with |
-| `baton service stop` | Stops the service until the next login |
-| `baton service status` | Shows whether the service is installed and running |
+| `baton service stop` | Stops the service; it starts again at the next login unless it is disabled |
+| `baton service enable` | Makes the service start at every login, as it does after installation |
+| `baton service disable` | Keeps the service from starting at login |
+| `baton service status` | Shows whether the service is installed, running and started at login |
 | `baton service uninstall` | Stops the service and removes it |
 | `baton list` | Shows the quota of all accounts |
 | `baton show NAME` | Shows one account in detail, with its last error |
@@ -120,7 +122,7 @@ Every command accepts `--json`:
 |---|---|
 | `list`, `enable`, `disable`, `switch`, `refresh` without a name | `{"daemon_running": ..., "switching": ..., "accounts": [...]}` |
 | `login`, `add`, `set-token`, `show`, `refresh NAME` | One account; `login` writes its prompts to standard error |
-| `service ...` | `{"installed": ..., "running": ..., "file": "..."}` |
+| `service ...` | `{"installed": ..., "enabled": ..., "running": ..., "file": "..."}` |
 | `remove` | `{"removed": "NAME"}` |
 | `version` | `{"version": "..."}` |
 | `daemon` | Nothing; the log goes to standard error, one JSON object per line |
@@ -151,11 +153,15 @@ Anthropic's terms do not allow developers to collect or store Claude.ai credenti
 
 ```bash
 baton service install      # install and start now, then start at every login
-baton service status       # show whether it is installed and running
-baton service stop         # stop until the next login
+baton service status       # show its state
+baton service stop         # stop now
 baton service start        # start again with the same options
+baton service disable      # do not start at login
+baton service enable       # start at login again
 baton service uninstall    # stop and remove
 ```
+
+`stop` and `start` act now, `enable` and `disable` on the next login: a stopped service that is enabled comes back when you log in, and a disabled one that is running keeps running. They are separate from `baton enable` and `baton disable`, which turn account switching on and off.
 
 While the service is stopped, quotas are not queried and accounts are not switched. Claude Code keeps using the account that was chosen last; `baton disable` restores the original sign-in.
 

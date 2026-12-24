@@ -165,10 +165,16 @@ func (p *program) app(args []string) *config.App {
 		Short: "start the installed service", Params: serviceParams{}, Items: items("home", "json"),
 	})
 	p.command(service, "stop", p.stopService, config.ClientSpec{
-		Short: "stop the service until the next login", Params: serviceParams{}, Items: items("home", "json"),
+		Short: "stop the service; it starts again at the next login unless it is disabled", Params: serviceParams{}, Items: items("home", "json"),
+	})
+	p.command(service, "enable", p.enableService, config.ClientSpec{
+		Short: "start the service at every login", Params: serviceParams{}, Items: items("home", "json"),
+	})
+	p.command(service, "disable", p.disableService, config.ClientSpec{
+		Short: "do not start the service at login", Params: serviceParams{}, Items: items("home", "json"),
 	})
 	p.command(service, "status", p.serviceStatus, config.ClientSpec{
-		Short: "show whether the service is installed and running", Params: serviceParams{}, Items: items("home", "json"),
+		Short: "show whether the service is installed, running and started at login", Params: serviceParams{}, Items: items("home", "json"),
 	})
 	p.command(service, "uninstall", p.uninstallService, config.ClientSpec{
 		Short: "stop the service and remove it", Params: serviceParams{}, Items: items("home", "json"),

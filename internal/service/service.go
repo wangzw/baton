@@ -127,6 +127,46 @@ func Running(ctx context.Context) (bool, error) {
 	return state == "active", ctx.Err()
 }
 
+// Enabled reports whether the service starts at login.
+func Enabled(ctx context.Context) (bool, error) {
+	if !Installed() {
+		return false, nil
+	}
+	if runtime.GOOS == "darwin" {
+		// Unlike the domain of the desktop session, this one also exists for a
+		// user who is only signed in over SSH. launchd starts a service unless it
+		// is told otherwise.
+		output, err := exec.CommandContext(ctx, "launchctl", "print-disabled", "user/"+strconv.Itoa(os.Getuid())).Output()
+		var exit *exec.ExitError
+		if err != nil && !errors.As(err, &exit) {
+			return false, err
+		}
+		return !bytes.Contains(output, []byte(`"`+label+`" => disabled`)), ctx.Err()
+	}
+	output, err := exec.CommandContext(ctx, "systemctl", "--user", "is-enabled", unit).Output()
+	state := strings.TrimSpace(string(output))
+	if state == "" && err != nil {
+		return false, fmt.Errorf("systemctl --user is-enabled %s: %w", unit, err)
+	}
+	return state == "enabled", ctx.Err()
+}
+
+// SetEnabled decides whether the service starts at login. It neither starts nor
+// stops it now.
+func SetEnabled(ctx context.Context, enabled bool) error {
+	if !Installed() {
+		return ErrNotInstalled
+	}
+	action := "disable"
+	if enabled {
+		action = "enable"
+	}
+	if runtime.GOOS == "darwin" {
+		return run(ctx, "launchctl", action, target())
+	}
+	return run(ctx, "systemctl", "--user", action, unit)
+}
+
 // Start runs the installed service as it is defined.
 func Start(ctx context.Context) error {
 	if !Installed() {
@@ -143,10 +183,19 @@ func Start(ctx context.Context) error {
 	if loaded(ctx) {
 		return run(ctx, "launchctl", "kickstart", target())
 	}
-	return load(ctx, path)
+	enabled, err := Enabled(ctx)
+	if err != nil {
+		return err
+	}
+	err = load(ctx, path)
+	if !enabled {
+		// launchd only loads an enabled service.
+		err = errors.Join(err, SetEnabled(context.WithoutCancel(ctx), false))
+	}
+	return err
 }
 
-// Stop ends the running service. It starts again at the next login.
+// Stop ends the running service. An enabled one starts again at the next login.
 func Stop(ctx context.Context) error {
 	if !Installed() {
 		return ErrNotInstalled

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -572,7 +573,11 @@ stop() {
 		"launchctl": common + `case $1 in
 print) [ -f "$state/pid" ] && printf 'x = {\n\tstate = running\n}\n';;
 bootout) stop;;
+enable) rm -f "$state/disabled";;
+disable) touch "$state/disabled";;
+print-disabled) [ ! -f "$state/no-domain" ] || exit 112; if [ -f "$state/disabled" ]; then printf '\t\t"com.wangzw.baton" => disabled\n'; fi;;
 bootstrap)
+	[ ! -f "$state/disabled" ] || exit 5
 	sed -n '/<array>/,/<.array>/s/.*<string>\(.*\)<.string>.*/\1/p' "$3" | sed 's/&#34;/"/g; s/&#39;/'"'"'/g; s/&amp;/\&/g' > "$state/arguments"
 	set --
 	while IFS= read -r line; do set -- "$@" "$line"; done < "$state/arguments"
@@ -580,7 +585,10 @@ bootstrap)
 esac
 `,
 		"systemctl": common + `case $2 in
-stop|disable) stop;;
+enable) touch "$state/enabled";;
+disable) rm -f "$state/enabled"; [ "$3" != --now ] || stop;;
+is-enabled) if [ -f "$state/enabled" ]; then echo enabled; else echo disabled; exit 1; fi;;
+stop) stop;;
 is-active) if [ -f "$state/pid" ]; then echo active; else echo inactive; exit 3; fi;;
 start|restart)
 	stop
@@ -690,6 +698,50 @@ func TestServiceStartAndStop(t *testing.T) {
 	}
 }
 
+func TestServiceEnableAndDisable(t *testing.T) {
+	f := newFixture(t)
+	f.serviceManager()
+	status := func(enabled, running bool) {
+		t.Helper()
+		var got struct{ Installed, Enabled, Running bool }
+		if err := json.Unmarshal([]byte(f.must("", "service", "status", "--json").stdout), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Enabled != enabled || got.Running != running {
+			t.Errorf("status = %+v, want enabled %v and running %v", got, enabled, running)
+		}
+	}
+	f.refused("the service is not installed", "", "service", "enable")
+	f.refused("the service is not installed", "", "service", "disable")
+	status(false, false)
+	f.must("", "service", "install")
+	status(true, true)
+	// Neither command starts or stops the daemon.
+	for range 2 {
+		f.must("", "service", "disable")
+		status(false, true)
+	}
+	if got := f.must("", "service", "stop"); strings.Contains(got.stdout, "login") {
+		t.Errorf("stop announces a start at the next login: %s", got.stdout)
+	}
+	status(false, false)
+	f.must("", "service", "start")
+	status(false, true)
+	f.must("", "service", "stop")
+	for range 2 {
+		f.must("", "service", "enable")
+		status(true, false)
+	}
+	if got := f.must("", "service", "stop"); !strings.Contains(got.stdout, "until the next login") {
+		t.Errorf("stop does not mention the next login: %s", got.stdout)
+	}
+	f.must("", "service", "disable")
+	f.must("", "service", "install")
+	status(true, true)
+	f.must("", "service", "uninstall")
+	status(false, false)
+}
+
 func TestServiceLeavesAnotherDaemonAlone(t *testing.T) {
 	f := newFixture(t)
 	f.serviceManager()
@@ -741,5 +793,21 @@ func TestEnableTellsAboutTheAccountDialog(t *testing.T) {
 	t.Setenv(accountDialogVariable, "1")
 	if got := f.must("", "enable"); strings.Contains(got.stderr, accountDialogVariable) {
 		t.Errorf("told although the variable is set:\n%s", got.stderr)
+	}
+}
+
+func TestServiceStatusWithoutADesktopSession(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("only launchd has a domain for the desktop session")
+	}
+	f := newFixture(t)
+	f.serviceManager()
+	f.must("", "service", "install")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(f.claude), "no-domain"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.must("", "service", "stop")
+	if got := f.must("", "service", "status"); !strings.Contains(got.stdout, "The service is stopped") {
+		t.Errorf("status: %s", got.stdout)
 	}
 }
