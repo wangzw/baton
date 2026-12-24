@@ -7,11 +7,16 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/wangzw/baton/internal/filelock"
+	"github.com/wangzw/baton/internal/service"
 )
 
 const goodToken = "sk-ant-oat01-good-account-token"
@@ -531,5 +536,117 @@ func TestLoginNamesTheAccount(t *testing.T) {
 	}
 	if !strings.HasSuffix(f.recorded("logouts"), "c@x.test\n") {
 		t.Errorf("signed out %q", f.recorded("logouts"))
+	}
+}
+
+// TestMain lets the test binary stand in for baton when a service starts it.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "daemon" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+		status := Main(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+		stop()
+		os.Exit(status)
+	}
+	os.Exit(m.Run())
+}
+
+// serviceManager installs a launchctl and a systemctl that run the command in
+// the service file.
+func (f fixture) serviceManager() {
+	f.t.Helper()
+	dir := filepath.Dir(f.claude)
+	common := fmt.Sprintf(`#!/bin/sh
+state='%s'
+echo "$*" >> "$state/service-calls"
+start() {
+	"$@" </dev/null >/dev/null 2>"$state/service-log" &
+	echo $! > "$state/pid"
+}
+stop() {
+	[ -f "$state/pid" ] || return 0
+	pid=$(cat "$state/pid"); rm "$state/pid"; kill "$pid"
+	while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+}
+`, dir)
+	scripts := map[string]string{
+		"launchctl": common + `case $1 in
+print) [ -f "$state/pid" ];;
+bootout) stop;;
+bootstrap)
+	sed -n '/<array>/,/<.array>/s/.*<string>\(.*\)<.string>.*/\1/p' "$3" | sed 's/&#34;/"/g; s/&#39;/'"'"'/g; s/&amp;/\&/g' > "$state/arguments"
+	set --
+	while IFS= read -r line; do set -- "$@" "$line"; done < "$state/arguments"
+	start "$@";;
+esac
+`,
+		"systemctl": common + `case $2 in
+stop|disable) stop;;
+restart)
+	stop
+	line=$(sed -n 's/^ExecStart=//p' "$XDG_CONFIG_HOME/systemd/user/baton.service" | sed 's/%%/%/g; s/\$\$/\\$/g')
+	eval "set -- $line"
+	start "$@";;
+esac
+`,
+	}
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, "bin", name), []byte(script), 0o700); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	f.t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "user config"))
+	f.t.Cleanup(func() { _ = service.Uninstall(context.Background()) })
+}
+
+func TestService(t *testing.T) {
+	f := newFixture(t)
+	f.serviceManager()
+	t.Setenv("HTTPS_PROXY", `http://user:p"a$s%&<@proxy.test`)
+	f.refused("the service is not installed", "", "service", "uninstall")
+	f.refused("--interval must be at least", "", "service", "install", "--interval", "1m")
+	running := func(want bool) {
+		t.Helper()
+		if got := f.must("", "list", "--json"); strings.Contains(got.stdout, `"daemon_running": true`) != want {
+			t.Errorf("daemon running is not %v:\n%s", want, got.stdout)
+		}
+	}
+	f.must("", "service", "install")
+	running(true)
+	// Installing again updates the running service.
+	f.must("", "service", "install", "--interval", "10m")
+	running(true)
+	path, err := service.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(content), "10m0s") || !strings.Contains(string(content), "HTTPS_PROXY") {
+		t.Errorf("definition = %s, %v", content, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, %v", info.Mode(), err)
+	}
+	got := f.must("", "service", "uninstall", "--json")
+	if !strings.Contains(got.stdout, `"installed": false`) {
+		t.Errorf("uninstall: %s", got.stdout)
+	}
+	running(false)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the definition remains: %v", err)
+	}
+}
+
+func TestServiceLeavesAnotherDaemonAlone(t *testing.T) {
+	f := newFixture(t)
+	f.serviceManager()
+	f.must("", "list")
+	lock, err := filelock.Try(filepath.Join(f.home, "daemon.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	f.refused("already running outside the service", "", "service", "install")
+	if service.Installed() {
+		t.Error("the service was installed")
 	}
 }

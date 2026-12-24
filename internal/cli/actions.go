@@ -33,6 +33,8 @@ const (
 	maxTokenBytes = 4096
 )
 
+var errInterval = fmt.Errorf("--interval must be at least %s, because every query uses quota", minInterval)
+
 // commandLog lets only errors through, because commands print their own messages.
 var commandLog = assembly.Log{Level: "error", Format: "text"}
 
@@ -62,7 +64,7 @@ func (p *program) daemon(ctx context.Context, in config.Invocation) error {
 	}
 	p.json = params.JSON
 	if params.Interval < minInterval {
-		return fmt.Errorf("--interval must be at least %s, because every query uses quota", minInterval)
+		return errInterval
 	}
 	h, err := assembly.Open(params.Home)
 	if err != nil {

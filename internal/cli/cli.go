@@ -60,6 +60,10 @@ type (
 		JSON bool   `config:"json"`
 		Name string `config:"name"`
 	}
+	uninstallParams struct {
+		Home string `config:"home"`
+		JSON bool   `config:"json"`
+	}
 	versionParams struct {
 		JSON bool `config:"json"`
 	}
@@ -149,6 +153,16 @@ func (p *program) app(args []string) *config.App {
 		Short:  "run in the foreground and query every account on a schedule",
 		Params: daemonParams{Claude: "claude", Timeout: defaultTimeout, Interval: defaultInterval},
 		Items:  items("home", "claude", "timeout", "interval", "json"),
+	})
+	service := root.Sub("service")
+	service.Describe("run the daemon as a service of this user", "")
+	p.command(service, "install", p.installService, config.ClientSpec{
+		Short:  "install the service or update it, and start it now and at every login",
+		Params: daemonParams{Claude: "claude", Timeout: defaultTimeout, Interval: defaultInterval},
+		Items:  items("home", "claude", "timeout", "interval", "json"),
+	})
+	p.command(service, "uninstall", p.uninstallService, config.ClientSpec{
+		Short: "stop the service and remove it", Params: uninstallParams{}, Items: items("home", "json"),
 	})
 	p.command(root, "login", p.login, config.ClientSpec{
 		Short:  "sign in to an account in the browser, adding it when it is new",

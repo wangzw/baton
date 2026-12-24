@@ -1,0 +1,251 @@
+// Package service runs the daemon as a service of the user: a launchd agent on
+// macOS and a systemd user unit on Linux.
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	label       = "com.wangzw.baton"
+	unit        = "baton.service"
+	stopTimeout = 30 * time.Second
+)
+
+// ErrNotInstalled reports that there is no service to remove.
+var ErrNotInstalled = errors.New("the service is not installed")
+
+// Definition is what the service runs.
+type Definition struct {
+	// Command is the program, as an absolute path, and its arguments.
+	Command []string
+	// Environment holds entries of the form NAME=value.
+	Environment []string
+	// Log is the file that receives the output on macOS. systemd keeps it in
+	// its journal.
+	Log string
+}
+
+// Path is the file that defines the service.
+func Path() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "LaunchAgents", label+".plist"), nil
+	case "linux":
+		config := os.Getenv("XDG_CONFIG_HOME")
+		if !filepath.IsAbs(config) {
+			config = filepath.Join(home, ".config")
+		}
+		return filepath.Join(config, "systemd", "user", unit), nil
+	}
+	return "", fmt.Errorf("services are not supported on %s", runtime.GOOS)
+}
+
+// Installed reports whether the service is defined.
+func Installed() bool {
+	path, err := Path()
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(path)
+	return err == nil
+}
+
+// Install defines the service, replacing an earlier definition, and starts it
+// now and at every login.
+func Install(ctx context.Context, d Definition) error {
+	for _, value := range slices.Concat(d.Command, d.Environment, []string{d.Log}) {
+		if strings.ContainsFunc(value, func(r rune) bool { return r < ' ' }) {
+			return errors.New("a path or variable of the service contains a control character")
+		}
+	}
+	path, err := Path()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" {
+		// launchd keeps running what it loaded, so the old service goes first.
+		if err := unload(ctx); err != nil {
+			return err
+		}
+		if err := write(path, plist(d)); err != nil {
+			return err
+		}
+		if err := run(ctx, "launchctl", "enable", target()); err != nil {
+			return err
+		}
+		return run(ctx, "launchctl", "bootstrap", domain(), path)
+	}
+	if err := write(path, systemdUnit(d)); err != nil {
+		return err
+	}
+	if err := run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
+		return err
+	}
+	if err := run(ctx, "systemctl", "--user", "enable", unit); err != nil {
+		return err
+	}
+	return run(ctx, "systemctl", "--user", "restart", unit)
+}
+
+// Stop ends the running service. It starts again at the next login.
+func Stop(ctx context.Context) error {
+	if runtime.GOOS == "darwin" {
+		return unload(ctx)
+	}
+	return run(ctx, "systemctl", "--user", "stop", unit)
+}
+
+// Uninstall stops the service and removes its definition.
+func Uninstall(ctx context.Context) error {
+	path, err := Path()
+	if err != nil {
+		return err
+	}
+	if !Installed() {
+		return ErrNotInstalled
+	}
+	if runtime.GOOS == "darwin" {
+		if err := unload(ctx); err != nil {
+			return err
+		}
+		return os.Remove(path)
+	}
+	if err := run(ctx, "systemctl", "--user", "disable", "--now", unit); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return run(ctx, "systemctl", "--user", "daemon-reload")
+}
+
+func domain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
+func target() string { return domain() + "/" + label }
+
+func loaded(ctx context.Context) bool {
+	return exec.CommandContext(ctx, "launchctl", "print", target()).Run() == nil
+}
+
+// unload removes the service from launchd and waits until it has ended, since
+// launchd does not take a service in again before.
+func unload(ctx context.Context) error {
+	if !loaded(ctx) {
+		return ctx.Err()
+	}
+	bootoutErr := run(ctx, "launchctl", "bootout", target())
+	for deadline := time.Now().Add(stopTimeout); loaded(ctx); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return errors.Join(errors.New("the running service did not stop"), bootoutErr)
+		}
+	}
+	return ctx.Err()
+}
+
+func run(ctx context.Context, name string, arguments ...string) error {
+	output, err := exec.CommandContext(ctx, name, arguments...).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	detail := strings.Join(strings.Fields(string(output)), " ")
+	return fmt.Errorf("%s %s: %w: %s", name, strings.Join(arguments, " "), err, detail)
+}
+
+// write keeps the file private, because a proxy address can hold a password.
+func write(path string, content []byte) error {
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".baton-*")
+	if err != nil {
+		return err
+	}
+	_, writeErr := temporary.Write(content)
+	err = errors.Join(writeErr, temporary.Close())
+	if err == nil {
+		err = os.Rename(temporary.Name(), path)
+	}
+	if err != nil {
+		if removeErr := os.Remove(temporary.Name()); !errors.Is(removeErr, fs.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+	}
+	return err
+}
+
+func plist(d Definition) []byte {
+	var b bytes.Buffer
+	text := func(indent, element, value string) {
+		b.WriteString(indent + "<" + element + ">")
+		_ = xml.EscapeText(&b, []byte(value))
+		b.WriteString("</" + element + ">\n")
+	}
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>` + label + `</string>
+	<key>ProgramArguments</key>
+	<array>
+`)
+	for _, argument := range d.Command {
+		text("\t\t", "string", argument)
+	}
+	b.WriteString("\t</array>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n")
+	for _, entry := range d.Environment {
+		name, value, _ := strings.Cut(entry, "=")
+		text("\t\t", "key", name)
+		text("\t\t", "string", value)
+	}
+	b.WriteString(`	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>StandardErrorPath</key>
+`)
+	text("\t", "string", d.Log)
+	b.WriteString("</dict>\n</plist>\n")
+	return b.Bytes()
+}
+
+func systemdUnit(d Definition) []byte {
+	// systemd expands % everywhere and $ in commands.
+	quote := func(value string) string {
+		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`).Replace(value) + `"`
+	}
+	var b bytes.Buffer
+	b.WriteString("[Unit]\nDescription=Claude Code quota daemon\n\n[Service]\nExecStart=")
+	for i, argument := range d.Command {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(strings.ReplaceAll(quote(argument), "$", "$$"))
+	}
+	b.WriteByte('\n')
+	for _, entry := range d.Environment {
+		b.WriteString("Environment=" + quote(entry) + "\n")
+	}
+	b.WriteString("Restart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n")
+	return b.Bytes()
+}

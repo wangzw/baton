@@ -1,130 +1,128 @@
 # baton
 
-登记多个 Claude Code 账户，由 daemon 定时查询配额，用命令行查看。支持 macOS 和 Linux。
+Register several Claude Code accounts, let a daemon query their quota on a schedule, and read it on the command line. Runs on macOS and Linux.
 
-## 使用
+## Usage
 
-先安装 Claude Code，再编译 `baton`（需要能访问 `github.com/wangzw/speed`）：
+Install Claude Code first, then build `baton` (the build needs access to `github.com/wangzw/speed`):
 
 ```bash
 make build
 ```
 
-登记账户有两种方式，可以混用。
+There are two ways to register an account, and you can mix them.
 
-**浏览器登录（推荐）。**`baton` 调用官方的 `claude auth login`，你在浏览器里授权：
+The recommended one is to sign in with the browser. `baton` calls the official `claude auth login`, and you authorize it on the web page:
 
 ```bash
-baton login 主账户
+baton login main
 ```
 
-能显示邮箱、组织、套餐和最晚到期时间，实际可能提前几天到期。使用不会延长登录，到期后重新执行同一条命令。
+This way `baton` can show the email address, organization, plan and latest expiry of the sign-in, which may end a few days earlier. Using the account does not extend the sign-in. When it has expired, run the same command again.
 
-登录多个账户时，浏览器可能沿用上一个账户，授权前先确认页面上的账户，或使用无痕窗口。登录成功后会显示邮箱和组织；加上 `--email 邮箱` 时，登录成其他账户会被拒绝。没有浏览器的服务器上，把终端显示的链接拿到其他电脑打开，再按提示完成。
+With several accounts, the browser may still be signed in to the previous one, so check the account on the page before you authorize, or use a private window. After signing in, `baton` prints the email address and organization. With `--email ADDRESS` it refuses any other account. On a server without a browser, open the link shown in the terminal on another computer and follow the prompts.
 
-**填入 token。**在任意机器上用要登记的账户运行 `claude setup-token`，再把 token 交给 `baton`：
+The other way is a token. Run `claude setup-token` on any machine with the account you want to register, then give the token to `baton`:
 
 ```bash
-baton add 备用                            # 提示粘贴 token，输入不显示
-baton add 备用 --token-file token.txt     # 或者从文件读取
+baton add spare                            # prompts for the token and hides the input
+baton add spare --token-file token.txt     # or reads it from a file
 ```
 
-登记后启动 daemon，查看配额：
+Then start the daemon and look at the quota:
 
 ```bash
-baton daemon    # 前台运行，默认每 5 分钟查询一次
+baton daemon    # runs in the foreground, queries every 5 minutes by default
 baton list
 ```
 
-## 自动切换账户
+## Automatic account switching
 
 ```bash
-baton enable     # 备份 Claude Code 现在的默认登录，开始使用最合适的账户
-baton daemon     # 保持运行，由它决定何时切换
-baton disable    # 停止切换，恢复原来的登录
+baton enable     # back up Claude Code's current default sign-in and use the best account
+baton daemon     # keep this running; it decides when to switch
+baton disable    # stop switching and restore the original sign-in
 ```
 
-照常运行 `claude` 即可。`baton` 替换的是 Claude Code 的默认登录，运行中的会话不用重启，macOS 上约 30 秒后改用新账户。会话历史、设置、插件和 MCP 服务器的登录都不变。
+Run `claude` as usual. `baton` replaces Claude Code's default sign-in, so running sessions need no restart; on macOS they move to the new account after about 30 seconds. Session history, settings, plugins and MCP server sign-ins stay the same.
 
-daemon 每次查询后检查当前账户，满足以下任一条件就切换：
+After each round of queries the daemon checks the current account and switches when any of these is true:
 
-- 5 小时用量达到 90%，或 7 天用量达到 95%。
-- 登录已到期。
-- 另一个账户的 7 天用量低 20 个百分点以上。用 `baton switch NAME` 指定的账户不受这一条影响。
+- The account has used 90% of its 5-hour quota or 95% of its 7-day quota.
+- Its sign-in has expired.
+- Another account has used at least 20 percentage points less of its 7-day quota. This does not apply to an account you chose with `baton switch NAME`.
 
-目标是未达上限的账户里，“7 天剩余配额 ÷ 距重置的时间”最大的一个。没有合适的账户就不切换。只有 `baton login` 登录的账户参与，用 `setup-token` 的 token 添加的账户不参与。
+Among the accounts below both limits, it picks the one with the highest remaining 7-day quota divided by the time until that quota resets. If no account qualifies, it does not switch. Only accounts registered with `baton login` take part; accounts added with a `setup-token` token do not.
 
-需要知道的限制：
+Limitations:
 
-- 使用默认登录的所有 Claude Code 会话一起切换。设置了 `CLAUDE_CONFIG_DIR` 或 `CLAUDE_CODE_OAUTH_TOKEN` 的会话不受影响。
-- 切换后提示词缓存大概率失效，长对话的下一条消息会多耗一些配额。
-- 启用期间不要在 Claude Code 里执行 `/login` 或 `/logout`。`baton` 发现默认登录被换掉后会停止切换并报错，用 `baton enable` 重新开始，或用 `baton disable` 停用：新的登录会保留，登出的则恢复原来的登录。此时原来使用的账户需要用 `baton login` 重新登录。
-- `/status` 显示的邮箱可能仍是原来的账户，以 `baton list` 中带 `*` 的为准。
-- 凭据的存储格式没有官方文档，Claude Code 升级后可能变化。`baton` 遇到不认识的格式会停止切换。`go test ./internal/credential` 会用本机的 `claude` 检查。
-- 自动轮换账户是否符合 Anthropic 的条款没有明确说法，只应使用你本人的账户。
+- All Claude Code sessions that use the default sign-in switch together. Sessions with `CLAUDE_CONFIG_DIR` or `CLAUDE_CODE_OAUTH_TOKEN` set are not affected.
+- A switch most likely invalidates the prompt cache, so the next message in a long conversation uses more quota.
+- Do not run `/login` or `/logout` in Claude Code while switching is enabled. When `baton` finds that the default sign-in was changed, it stops switching and reports an error. Run `baton enable` to start again or `baton disable` to turn switching off: a new sign-in is kept, and after a sign-out the original one is restored. The account that was in use then needs a new `baton login`.
+- `/status` may still show the email address of the original account. The account marked `*` in `baton list` is the one in use.
+- The format in which Claude Code stores credentials is undocumented and may change with an upgrade. `baton` stops switching when it does not recognize the format. `go test ./internal/credential` checks it against the installed `claude`.
+- Anthropic's terms do not say clearly whether rotating accounts automatically is allowed. Use only accounts that are your own.
 
-## 命令
+## Commands
 
-| 命令 | 作用 |
+| Command | What it does |
 |---|---|
-| `baton daemon` | 定时查询所有账户 |
-| `baton login NAME` | 在浏览器中登录；账户不存在就登记，已存在就重新登录 |
-| `baton add NAME` | 验证 token 并登记账户 |
-| `baton enable` | 开始自动切换账户 |
-| `baton disable` | 停止切换，恢复原来的登录 |
-| `baton switch [NAME]` | 立即切换账户；不写名称就选最合适的 |
-| `baton list` | 显示全部账户的配额 |
-| `baton show NAME` | 显示单个账户的详情和最近错误 |
-| `baton refresh [NAME]` | 立即查询，不需要 daemon |
-| `baton set-token NAME` | 验证并更换 token，也可把登录账户改为使用 token |
-| `baton remove NAME` | 删除账户；浏览器登录的账户同时登出 |
+| `baton daemon` | Queries all accounts on a schedule |
+| `baton login NAME` | Signs in with the browser; registers the account if it is new, otherwise renews its sign-in |
+| `baton add NAME` | Verifies a token and registers the account |
+| `baton enable` | Turns automatic switching on |
+| `baton disable` | Turns it off and restores the original sign-in |
+| `baton switch [NAME]` | Switches now, to the best account when no name is given |
+| `baton service install` | Installs the daemon as a service and starts it, or updates an installed one |
+| `baton service uninstall` | Stops the service and removes it |
+| `baton list` | Shows the quota of all accounts |
+| `baton show NAME` | Shows one account in detail, with its last error |
+| `baton refresh [NAME]` | Queries now, without the daemon |
+| `baton set-token NAME` | Verifies and replaces a token; also changes a browser sign-in to a token |
+| `baton remove NAME` | Removes an account, and signs it out if it used the browser |
 
-所有命令都支持 `--json`：
+Every command accepts `--json`:
 
-| 命令 | 标准输出 |
+| Command | Standard output |
 |---|---|
-| `list`、不带名称的 `refresh` | `{"daemon_running": ..., "accounts": [...]}` |
-| `login`、`add`、`set-token`、`show`、`refresh NAME` | 单个账户；`login` 的登录提示写到标准错误 |
+| `list`, `enable`, `disable`, `switch`, `refresh` without a name | `{"daemon_running": ..., "switching": ..., "accounts": [...]}` |
+| `login`, `add`, `set-token`, `show`, `refresh NAME` | One account; `login` writes its prompts to standard error |
+| `service install`, `service uninstall` | `{"installed": ..., "file": "..."}` |
 | `remove` | `{"removed": "NAME"}` |
 | `version` | `{"version": "..."}` |
-| `daemon` | 无，日志以每行一个 JSON 对象写到标准错误 |
+| `daemon` | Nothing; the log goes to standard error, one JSON object per line |
 
-命令失败时退出码为 1，加了 `--json` 就向标准错误写 `{"error": "..."}`。`refresh` 有账户查询失败时，标准输出仍有完整结果，每个账户的 `status` 和 `error` 说明原因。命令行写错时退出码为 2，报错始终是普通文本。
+A failed command exits with status 1, and with `--json` it writes `{"error": "..."}` to standard error. When `refresh` cannot query some accounts, standard output still has the full result, and the `status` and `error` of each account give the reason. A command line that cannot be parsed exits with status 2, and its error is always plain text.
 
-选项也可以用环境变量设置：`BATON_HOME`、`BATON_CLAUDE`、`BATON_INTERVAL`、`BATON_TIMEOUT`。
+Some options can also be set through environment variables: `BATON_HOME`, `BATON_CLAUDE`, `BATON_INTERVAL` and `BATON_TIMEOUT`.
 
-## 查询方式
+## How the quota is read
 
-每次查询用账户的 token 或登录运行一次 `claude -p`，从输出的 `rate_limit_event` 里读取 5 小时和 7 天两个窗口。每次查询都是一次真实的模型请求，会消耗少量配额，所以间隔不能短于 5 分钟。
+Each query runs `claude -p` once with the account's token or sign-in and reads the 5-hour and 7-day windows from the `rate_limit_event` in the output. Every query is a real model request that uses a little quota, which is why the interval cannot be shorter than 5 minutes.
 
-查询失败时保留上次的配额，5 分钟后重试，之后每次间隔加倍，最长 30 分钟；查询间隔设得比 30 分钟长时，最长为查询间隔。成功一次后恢复正常间隔。token 或登录失效的账户停止定时查询，更换 token、重新登录或手动 `refresh` 成功后恢复。窗口过了重置时间就不再显示旧的百分比，JSON 里的 `used_percentage` 为 `null`。
+When a query fails, `baton` keeps the last known quota and retries after 5 minutes, then doubles the wait each time up to 30 minutes, or up to the query interval if that is longer. After a success the normal interval applies again. An account whose token or sign-in is no longer valid is not queried on schedule until you replace the token, sign in again or `refresh` it successfully. Once a window has passed its reset time, the old percentage is no longer shown, and `used_percentage` is `null` in JSON.
 
-拿不到按模型的周配额。使用 token 的账户还拿不到邮箱、套餐和到期时间：名称由你填写，`baton` 无法核对它对应哪个账户，到期日按填入时间加一年估算。
+Weekly quotas per model are not available. For accounts with a token, the email address, plan and expiry are not available either: you choose the name, `baton` cannot check which account it belongs to, and the expiry shown is an estimate of one year after the token was entered.
 
-## 数据与安全
+## Data and security
 
-数据放在 `~/.baton`，只有本人可以访问。token 加密后存入 `baton.db`，密钥在同目录的 `key` 文件里：只泄露数据库不会泄露 token，但能读取整个目录的人可以解密。备份时两个文件要一起备份，丢失 `key` 后只能重新登记账户。
+Data is kept in `~/.baton`, which only you can access. Tokens are encrypted in `baton.db`, and the encryption key is in the file `key` in the same directory. A leaked database alone does not reveal the tokens, but anyone who can read the whole directory can decrypt them. Back up both files together: without `key` you have to register the accounts again.
 
-`baton login` 的凭据存在 Claude Code 自己的位置：macOS 上是 Keychain，每个账户一个 `Claude Code-credentials-` 开头的条目；Linux 上是 `~/.baton/accounts/<目录>/config/.credentials.json`，明文，只有本人可以读取。启用自动切换后，当前账户的凭据移到 Claude Code 的默认位置，原来的登录另存一个条目。`baton` 不读写 Keychain 里的其他条目。凭据按目录路径存取，登记账户后不要移动或改名 `~/.baton`。不要用其他程序使用这些目录，否则可能互相挤掉登录。
+Credentials from `baton login` are kept where Claude Code keeps its own. On macOS that is the Keychain, with one item per account whose name starts with `Claude Code-credentials-`. On Linux it is `~/.baton/accounts/<directory>/config/.credentials.json`, in plain text and readable only by you. While switching is enabled, the credentials of the account in use move to Claude Code's default location, and your original sign-in is stored separately. `baton` does not read or write any other Keychain item.
 
-Anthropic 的条款不允许开发者收集或保存 Claude.ai 凭据，使用前请自行评估账户风险。
+Credentials are looked up by directory path, so do not move or rename `~/.baton` after registering accounts. Do not let other programs use the account directories, because they could invalidate each other's sign-ins.
 
-## 开机自启
+Anthropic's terms do not allow developers to collect or store Claude.ai credentials. Assess the risk to your accounts before using `baton`.
 
-先编辑 `deploy/` 里的示例，填好 `baton` 和 `claude` 的绝对路径。需要代理时，也要在里面设置 `HTTPS_PROXY`，因为 daemon 读不到 shell 的配置。
-
-macOS：
+## Running as a service
 
 ```bash
-cp deploy/com.wangzw.baton.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wangzw.baton.plist
+baton service install      # install and start now, then start at every login
+baton service uninstall    # stop and remove
 ```
 
-Linux：
+On macOS this is a launchd user agent that logs to `~/.baton/daemon.log`. On Linux it is a systemd user service: read its log with `journalctl --user -u baton`, and run `loginctl enable-linger` if it should keep running after you log out.
 
-```bash
-mkdir -p ~/.config/systemd/user
-cp deploy/baton.service ~/.config/systemd/user/
-systemctl --user enable --now baton
-loginctl enable-linger    # 退出登录后继续运行
-```
+The service remembers the paths of `baton` and `claude`, options such as `--interval`, and the proxy settings from the time of installation. Run `baton service install` again after moving a program or changing the proxy or an option. Do the same after rebuilding or upgrading `baton`, because the running service keeps the old version until then. Stop a `baton daemon` that runs in the foreground before installing the service.
+
+The service runs the `baton` that installed it, from where that file is. Install the program to its final place first.

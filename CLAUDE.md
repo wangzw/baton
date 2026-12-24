@@ -6,7 +6,6 @@ Supplements the `commit-convention` skill.
 
 ### Scopes
 
-- `account`, `assembly`, `cli`, `credential`, `filelock`, `poll`, `quota`: the package of that name under `internal/`
-- `deploy`: `deploy/`
+- `account`, `assembly`, `cli`, `credential`, `filelock`, `poll`, `quota`, `service`: the package of that name under `internal/`
 - `baton`: cross-cutting changes
 - `repo`: repository-level configuration

@@ -61,14 +61,18 @@ var arguments = []string{
 	"--tools", "",
 }
 
-// passedEnvironment lists the caller's variables a run keeps. Everything else is
-// dropped, so no other credential or provider setting can replace the token.
-var passedEnvironment = []string{
-	"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+// NetworkVariables are the variables that say how to reach Anthropic.
+var NetworkVariables = []string{
 	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
 	"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
 }
+
+// passedEnvironment lists the caller's variables a run keeps. Everything else is
+// dropped, so no other credential or provider setting can replace the token.
+var passedEnvironment = append([]string{
+	"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+}, NetworkVariables...)
 
 func environment(configDir, token string) []string {
 	env := make([]string, 0, len(passedEnvironment)+3)
