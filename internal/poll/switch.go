@@ -22,10 +22,11 @@ const (
 	// An account at one of these percentages is left for another one.
 	fiveHourLimit = 90
 	sevenDayLimit = 95
-	// balanceGap is how many percentage points less of the 7 days another
-	// account must have used to be preferred over one that is not at its limit.
-	// Every change costs the running conversations their prompt cache.
-	balanceGap = 20
+	// An account below its limits is left for one that has used this many
+	// percentage points less, for the 5 hours as fiveHourLoad counts them. Every change costs the running conversations their
+	// prompt cache, so smaller differences are accepted.
+	fiveHourGap = 30
+	sevenDayGap = 20
 	// Claude Code renews an access token during its last five minutes, and a
 	// session notices a changed sign-in after up to half a minute.
 	renewalMargin = 7 * time.Minute
@@ -208,12 +209,27 @@ func used(percentage *float64, resetsAt *int64, now time.Time) float64 {
 	return *percentage
 }
 
+func fiveHour(a account.Account, now time.Time) float64 {
+	return used(a.FiveHourUsed, a.FiveHourResetsAt, now)
+}
+
+// fiveHourLoad is the use of the 5 hours scaled by the part of them that is
+// left. What was used matters less the sooner it is given back.
+func fiveHourLoad(a account.Account, now time.Time) float64 {
+	percentage := fiveHour(a, now)
+	if percentage == 0 {
+		return 0
+	}
+	left := time.Unix(*a.FiveHourResetsAt, 0).Sub(now)
+	return percentage * min(left.Hours()/5, 1)
+}
+
 func sevenDay(a account.Account, now time.Time) float64 {
 	return used(a.SevenDayUsed, a.SevenDayResetsAt, now)
 }
 
 func exhausted(a account.Account, now time.Time) bool {
-	return used(a.FiveHourUsed, a.FiveHourResetsAt, now) >= fiveHourLimit || sevenDay(a, now) >= sevenDayLimit
+	return fiveHour(a, now) >= fiveHourLimit || sevenDay(a, now) >= sevenDayLimit
 }
 
 // expired reports whether the account must sign in again.
@@ -221,13 +237,29 @@ func expired(a account.Account, now time.Time) bool {
 	return a.Status == account.StatusLoginRequired || a.LoginExpiresAt != nil && now.Unix() >= *a.LoginExpiresAt
 }
 
-// best is the account with the most quota left per hour until its 7 days
-// reset, so that quota about to lapse is used first.
+// candidates are the accounts that can be put in use, and the lowest
+// fiveHourLoad among them.
+func candidates(accounts []account.Account, now time.Time) (usable []account.Account, lowest float64) {
+	lowest = 100
+	for _, a := range accounts {
+		if a.Auth == account.AuthOAuth && a.Status == account.StatusOK && !expired(a, now) && !exhausted(a, now) {
+			usable = append(usable, a)
+			lowest = min(lowest, fiveHourLoad(a, now))
+		}
+	}
+	return usable, lowest
+}
+
+// best picks among the accounts whose fiveHourLoad is about as low as the lowest
+// one, since that window runs out first. Of those it is the
+// account with the most quota left per hour until its 7 days reset, so that
+// quota about to lapse is used first.
 func best(accounts []account.Account, now time.Time) (account.Account, bool) {
+	usable, lowest := candidates(accounts, now)
 	var chosen account.Account
 	highest := -1.0
-	for _, a := range accounts {
-		if a.Auth != account.AuthOAuth || a.Status != account.StatusOK || expired(a, now) || exhausted(a, now) {
+	for _, a := range usable {
+		if fiveHourLoad(a, now)-lowest >= fiveHourGap {
 			continue
 		}
 		hours := 7 * 24.0
@@ -245,6 +277,7 @@ func best(accounts []account.Account, now time.Time) (account.Account, bool) {
 // the active one stays.
 func decide(accounts []account.Account, active string, pinned bool, now time.Time) (account.Account, string) {
 	target, ok := best(accounts, now)
+	_, lowest := candidates(accounts, now)
 	if !ok || target.Dir == active {
 		return account.Account{}, ""
 	}
@@ -257,8 +290,12 @@ func decide(accounts []account.Account, active string, pinned bool, now time.Tim
 			return target, "sign-in expired"
 		case exhausted(a, now):
 			return target, "quota nearly used up"
-		case !pinned && sevenDay(a, now)-sevenDay(target, now) >= balanceGap:
-			return target, "balance"
+		case pinned:
+		case fiveHourLoad(a, now)-lowest >= fiveHourGap:
+			return target, "balance of the 5 hours"
+		// A target with a higher load would soon be left again.
+		case sevenDay(a, now)-sevenDay(target, now) >= sevenDayGap && fiveHourLoad(target, now) <= fiveHourLoad(a, now):
+			return target, "balance of the 7 days"
 		}
 		return account.Account{}, ""
 	}

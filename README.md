@@ -52,9 +52,16 @@ After each round of queries the daemon checks the current account and switches w
 
 - The account has used 90% of its 5-hour quota or 95% of its 7-day quota.
 - Its sign-in has expired.
-- Another account has used at least 20 percentage points less of its 7-day quota. This does not apply to an account you chose with `baton switch NAME`.
+- The 5-hour load of another account is at least 30 points lower.
+- The best account, as described below, has used at least 20 percentage points less of its 7-day quota and its 5-hour load is not higher.
 
-Among the accounts below both limits, it picks the one with the highest remaining 7-day quota divided by the time until that quota resets. If no account qualifies, it does not switch. Only accounts registered with `baton login` take part; accounts added with a `setup-token` token do not.
+The 5-hour load is the percentage used multiplied by the part of the 5 hours that is left. An account at 80% that resets in 20 minutes has a load of about 5, and one at 40% that resets in 4 hours has a load of 32. The 90% limit applies to the percentage itself.
+
+The last two do not apply to an account you chose with `baton switch NAME`. Smaller differences are accepted, because every switch costs prompt cache.
+
+To pick the best account, `baton` looks at the 5-hour load first. It takes the accounts below both limits and leaves out those whose load is at least 30 points above the lowest one. Among the rest it picks the highest remaining 7-day quota divided by the time until that quota resets, so quota that is about to lapse is used first. If no account is below both limits, it does not switch.
+
+`baton` compares percentages and does not know that plans differ in size. Only accounts registered with `baton login` take part; accounts added with a `setup-token` token do not.
 
 Limitations:
 

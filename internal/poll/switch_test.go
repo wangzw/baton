@@ -17,14 +17,19 @@ import (
 func TestDecide(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	make := func(name string, five, seven float64, hours int64) account.Account {
-		soon, reset := now.Unix()+3600, now.Unix()+hours*3600
+		whole, reset := now.Unix()+5*3600, now.Unix()+hours*3600
 		return account.Account{
 			Name: name, Dir: name, Auth: account.AuthOAuth, Status: account.StatusOK,
-			FiveHourUsed: &five, FiveHourResetsAt: &soon, SevenDayUsed: &seven, SevenDayResetsAt: &reset,
+			FiveHourUsed: &five, FiveHourResetsAt: &whole, SevenDayUsed: &seven, SevenDayResetsAt: &reset,
 		}
 	}
 	with := func(a account.Account, auth account.Auth, status account.Status) account.Account {
 		a.Auth, a.Status = auth, status
+		return a
+	}
+	resetsIn := func(minutes int64, a account.Account) account.Account {
+		at := now.Unix() + minutes*60
+		a.FiveHourResetsAt = &at
 		return a
 	}
 	past := now.Unix() - 1
@@ -36,7 +41,17 @@ func TestDecide(t *testing.T) {
 		pinned   bool
 		want     string
 	}{
-		"below the limits":        {[]account.Account{make("a", 89, 50, 100), make("b", 0, 40, 100)}, "a", false, ""},
+		"below the limits":        {[]account.Account{make("a", 29, 50, 100), make("b", 0, 40, 100)}, "a", false, ""},
+		"5 hours unbalanced":      {[]account.Account{make("a", 30, 10, 100), make("b", 0, 40, 100)}, "a", false, "b"},
+		"5 hours when pinned":     {[]account.Account{make("a", 89, 10, 100), make("b", 0, 40, 100)}, "a", true, ""},
+		"5 hours go before 7":     {[]account.Account{make("a", 90, 10, 100), make("b", 80, 0, 100), make("c", 10, 60, 100)}, "a", false, "c"},
+		"7 days among similar":    {[]account.Account{make("a", 90, 10, 100), make("b", 35, 0, 100), make("c", 10, 60, 100)}, "a", false, "b"},
+		"no 7 days for 5 hours":   {[]account.Account{make("a", 5, 60, 100), make("b", 25, 10, 100)}, "a", false, ""},
+		"5 hours reset soon":      {[]account.Account{resetsIn(20, make("a", 80, 10, 100)), resetsIn(240, make("b", 40, 10, 100))}, "a", false, ""},
+		"no change to use it up":  {[]account.Account{resetsIn(240, make("a", 40, 10, 100)), resetsIn(20, make("b", 80, 10, 100))}, "a", false, ""},
+		"reset soon is a target":  {[]account.Account{make("a", 90, 10, 100), resetsIn(20, make("b", 80, 10, 100)), resetsIn(240, make("c", 40, 20, 100))}, "a", false, "b"},
+		"5 hours reset late":      {[]account.Account{resetsIn(240, make("a", 80, 10, 100)), resetsIn(240, make("b", 40, 10, 100))}, "a", false, "b"},
+		"the limit is not scaled": {[]account.Account{resetsIn(20, make("a", 90, 10, 100)), resetsIn(240, make("b", 40, 10, 100))}, "a", false, "b"},
 		"5 hours nearly used":     {[]account.Account{make("a", 90, 10, 100), make("b", 0, 60, 100)}, "a", false, "b"},
 		"7 days nearly used":      {[]account.Account{make("a", 0, 95, 100), make("b", 0, 94, 100)}, "a", false, "b"},
 		"5 hours already reset":   {[]account.Account{reset, make("b", 0, 10, 90)}, "a", false, ""},
@@ -272,4 +287,51 @@ func TestAnExpiredSignInIsLeftAtOnce(t *testing.T) {
 			t.Errorf("Disable: %v", err)
 		}
 	})
+}
+
+// Using the chosen account must not make baton change back and forth, also when
+// the 5 hours of the accounts reset at different times.
+func TestBalancingChangesRarely(t *testing.T) {
+	const window = 300
+	for name, test := range map[string]struct {
+		seven [2]float64
+		reset [2]int
+	}{
+		"equal weeks":   {[2]float64{10, 10}, [2]int{window, window}},
+		"unequal weeks": {[2]float64{60, 10}, [2]int{window, window}},
+		"resets apart":  {[2]float64{10, 10}, [2]int{20, 240}},
+		"half apart":    {[2]float64{40, 10}, [2]int{150, window}},
+	} {
+		five, seven, reset := [2]float64{}, test.seven, test.reset
+		active, changes, blocked := 0, 0, 0
+		// Half a percentage point a minute is what two accounts can sustain.
+		for minute := range 4 * window {
+			now := time.Unix(1_000_000+int64(minute)*60, 0)
+			week := now.Unix() + 100*3600
+			accounts := []account.Account{}
+			for i, dir := range []string{"a", "b"} {
+				if minute >= reset[i] {
+					five[i], reset[i] = 0, reset[i]+window
+				}
+				at := now.Unix() + int64(reset[i]-minute)*60
+				accounts = append(accounts, account.Account{
+					Dir: dir, Auth: account.AuthOAuth, Status: account.StatusOK,
+					FiveHourUsed: &five[i], FiveHourResetsAt: &at, SevenDayUsed: &seven[i], SevenDayResetsAt: &week,
+				})
+			}
+			if target, reason := decide(accounts, []string{"a", "b"}[active], false, now); reason != "" {
+				active = map[string]int{"a": 0, "b": 1}[target.Dir]
+				changes++
+			}
+			if five[active] >= 100 {
+				blocked++
+				continue
+			}
+			five[active] += 0.5
+			seven[active] += 0.05
+		}
+		if changes > 4*4 || blocked > 0 {
+			t.Errorf("%s: %d changes in 20 hours, %d minutes without quota", name, changes, blocked)
+		}
+	}
 }
