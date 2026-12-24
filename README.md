@@ -46,7 +46,7 @@ baton daemon     # keep this running; it decides when to switch
 baton disable    # stop switching and restore the original sign-in
 ```
 
-Run `claude` as usual. `baton` replaces Claude Code's default sign-in, so running sessions need no restart; on macOS they move to the new account after about 30 seconds. Session history, settings, plugins and MCP server sign-ins stay the same.
+Run `claude` as usual. `baton` replaces Claude Code's default sign-in, so running sessions need no restart once you have [let them continue](#letting-sessions-continue); on macOS they move to the new account after about 30 seconds. Session history, settings, plugins and MCP server sign-ins stay the same.
 
 After each round of queries the daemon checks the current account and switches when any of these is true:
 
@@ -66,11 +66,32 @@ To pick the best account, `baton` looks at the 5-hour load first. It takes the a
 Limitations:
 
 - All Claude Code sessions that use the default sign-in switch together. Sessions with `CLAUDE_CONFIG_DIR` or `CLAUDE_CODE_OAUTH_TOKEN` set are not affected.
+- Since version 2.1.339, Claude Code stops a session whose account changed ("This session belongs to another account") until you answer. See [Letting sessions continue](#letting-sessions-continue).
 - A switch most likely invalidates the prompt cache, so the next message in a long conversation uses more quota.
 - Do not run `/login` or `/logout` in Claude Code while switching is enabled. When `baton` finds that the default sign-in was changed, it stops switching and reports an error. Run `baton enable` to start again or `baton disable` to turn switching off: a new sign-in is kept, and after a sign-out the original one is restored. The account that was in use then needs a new `baton login`.
 - `/status` may still show the email address of the original account. The account marked `*` in `baton list` is the one in use.
 - The format in which Claude Code stores credentials is undocumented and may change with an upgrade. `baton` stops switching when it does not recognize the format. `go test ./internal/credential` checks it against the installed `claude`.
 - Anthropic's terms do not say clearly whether rotating accounts automatically is allowed. Use only accounts that are your own.
+
+### Letting sessions continue
+
+To turn that question off, add this to `~/.claude/settings.json`. Settings of a project do not work for it.
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"
+  }
+}
+```
+
+It applies to sessions started afterwards, so restart the open ones. `baton enable` reminds you when it is missing, but does not change your settings, because the question protects your conversations: once it is off, the earlier messages of a session, including files that Claude read, are sent with the new account, and the administrators of its organization may be able to read them. Leave it on if your accounts should not see each other's work.
+
+You can also answer "Continue, and don't ask again" in the dialog, which covers one pair of accounts in one direction. An organization can forbid continuing its conversations elsewhere; those sessions still stop. In the VS Code extension, some users report that the variable alone is not enough.
+
+After a change to another organization, Claude Code may also say that it cannot use its earlier thinking. The session continues, but uses more tokens for the next responses.
+
+Remote Control stops when the account changes, and it does not show the earlier messages of a session that moved to another account.
 
 ## Commands
 

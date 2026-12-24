@@ -650,3 +650,42 @@ func TestServiceLeavesAnotherDaemonAlone(t *testing.T) {
 		t.Error("the service was installed")
 	}
 }
+
+func TestEnableTellsAboutTheAccountDialog(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv(accountDialogVariable, "")
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	settings := filepath.Join(os.Getenv("HOME"), ".claude", "settings.json")
+	for content, told := range map[string]bool{
+		"":           true,
+		`{"env":{}}`: true,
+		`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"0"}}`:           true,
+		`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1","OTHER":2}}`: false,
+		`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"true"}}`:        false,
+		`not JSON`: true,
+	} {
+		if content != "" {
+			if err := os.WriteFile(settings, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := f.must("", "enable")
+		if strings.Contains(got.stderr, accountDialogVariable) != told {
+			t.Errorf("settings %q: told is not %v:\n%s", content, told, got.stderr)
+		}
+		if after, _ := os.ReadFile(settings); content != "" && string(after) != content {
+			t.Errorf("settings %q were changed to %q", content, after)
+		}
+		if err := os.WriteFile(settings, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.must("", "enable", "--json"); got.stderr != "" {
+		t.Errorf("enable --json wrote to standard error: %s", got.stderr)
+	}
+	t.Setenv(accountDialogVariable, "1")
+	if got := f.must("", "enable"); strings.Contains(got.stderr, accountDialogVariable) {
+		t.Errorf("told although the variable is set:\n%s", got.stderr)
+	}
+}
