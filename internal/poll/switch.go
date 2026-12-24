@@ -1,0 +1,477 @@
+package poll
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/vislake/speed/pkg/log"
+
+	"github.com/wangzw/baton/internal/account"
+	"github.com/wangzw/baton/internal/credential"
+	"github.com/wangzw/baton/internal/filelock"
+	"github.com/wangzw/baton/internal/quota"
+)
+
+const (
+	// An account at one of these percentages is left for another one.
+	fiveHourLimit = 90
+	sevenDayLimit = 95
+	// balanceGap is how many percentage points less of the 7 days another
+	// account must have used to be preferred over one that is not at its limit.
+	// Every change costs the running conversations their prompt cache.
+	balanceGap = 20
+	// Claude Code renews an access token during its last five minutes, and a
+	// session notices a changed sign-in after up to half a minute.
+	renewalMargin = 7 * time.Minute
+	// sameLogin is how far two expiries of one sign-in may be apart.
+	sameLogin = time.Minute
+)
+
+var (
+	ErrNoAccount  = errors.New("no signed-in account has quota left")
+	ErrNotEnabled = errors.New("switching is off; turn it on with baton enable")
+	errRenewing   = errors.New("the sign-in in use is being renewed; try again in a few minutes")
+	errForeign    = errors.New("the default sign-in of Claude Code was changed outside baton; run baton enable to go on with it as the original, or baton disable")
+)
+
+// SignIns stores sign-ins by configuration directory. The empty one is the
+// default, which every ordinary Claude Code session uses.
+type SignIns interface {
+	Read(ctx context.Context, dir string) (credential.SignIn, error)
+	Write(ctx context.Context, dir string, signIn credential.SignIn) error
+}
+
+// state says whose sign-in the default one is. A sign-in is kept in one place
+// only, because renewing it invalidates every copy.
+type state struct {
+	// Active is the Dir of the account in use. Empty means the original
+	// sign-in, which is the default one unless baton is changing it.
+	Active string `json:"active"`
+	// Login identifies the default sign-in; 0 is none.
+	Login int64 `json:"login"`
+	// Pinned is set when a person chose the account by name.
+	Pinned bool `json:"pinned"`
+	// Changing is set while the default sign-in is replaced by the one of Next.
+	Changing  bool   `json:"changing"`
+	Next      string `json:"next"`
+	NextLogin int64  `json:"next_login"`
+}
+
+func (p *Poller) file(name string) string { return filepath.Join(filepath.Dir(p.Dir), name) }
+
+func (p *Poller) stateFile() string { return p.file("active.json") }
+
+func (p *Poller) load() (*state, error) {
+	content, err := os.ReadFile(p.stateFile())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var s state
+	if err := json.Unmarshal(content, &s); err != nil {
+		return nil, fmt.Errorf("%s cannot be read: %w", p.stateFile(), err)
+	}
+	return &s, nil
+}
+
+func (p *Poller) save(s *state) error {
+	content, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	next := p.stateFile() + ".next"
+	if err := os.WriteFile(next, content, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(next, p.stateFile())
+}
+
+// Enabled reports whether baton chooses the default sign-in.
+func (p *Poller) Enabled() bool {
+	_, err := os.Stat(p.stateFile())
+	return err == nil
+}
+
+// ActiveDir is the Dir of the account in use, or empty.
+func (p *Poller) ActiveDir() string {
+	s, err := p.load()
+	if err != nil || s == nil {
+		return ""
+	}
+	return s.Active
+}
+
+// place is where the sign-in of dir is kept while it is not in use.
+func (p *Poller) place(dir string) string {
+	if dir == "" {
+		return p.file("original")
+	}
+	return filepath.Join(p.Dir, dir, "config")
+}
+
+func distance(a, b int64) int64 { return max(a, b) - min(a, b) }
+
+func same(a, b int64) bool { return distance(a, b) <= sameLogin.Milliseconds() }
+
+// shared returns the default sign-in after checking that it is the one s names.
+func (p *Poller) shared(ctx context.Context, s *state) (credential.SignIn, error) {
+	signIn, err := p.SignIns.Read(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	if !same(signIn.LoginExpiresAt(), s.Login) {
+		return nil, errForeign
+	}
+	return signIn, nil
+}
+
+// settle returns the state after completing or undoing a change that was cut
+// short. The caller holds the switch lock.
+func (p *Poller) settle(ctx context.Context) (*state, error) {
+	s, err := p.load()
+	if err != nil || s == nil || !s.Changing {
+		return s, err
+	}
+	signIn, err := p.SignIns.Read(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	switch login := signIn.LoginExpiresAt(); {
+	case same(login, s.NextLogin) && distance(login, s.NextLogin) < distance(login, s.Login):
+		return p.arrive(ctx, s)
+	case same(login, s.Login):
+		s.Changing, s.Next, s.NextLogin = false, "", 0
+		if s.Active == "" {
+			return nil, errors.Join(p.SignIns.Write(ctx, p.place(""), nil), os.Remove(p.stateFile()))
+		}
+		return s, p.save(s)
+	}
+	return nil, errForeign
+}
+
+// change puts the sign-in of the account in directory to in use and stores the
+// one used so far in its own place. An empty directory is the original sign-in.
+func (p *Poller) change(ctx context.Context, s *state, to string) (*state, error) {
+	current, err := p.shared(ctx, s)
+	if err != nil {
+		return s, err
+	}
+	next, err := p.SignIns.Read(ctx, p.place(to))
+	if err != nil {
+		return s, err
+	}
+	if (next == nil || next.Dead()) && to != "" {
+		return s, errors.New("the account has no usable sign-in; sign in again with baton login")
+	}
+	if current != nil {
+		if err := p.SignIns.Write(ctx, p.place(s.Active), current); err != nil {
+			return s, err
+		}
+	}
+	s.Changing, s.Next, s.NextLogin = true, to, next.LoginExpiresAt()
+	if err := p.save(s); err != nil {
+		return s, err
+	}
+	if err := p.SignIns.Write(ctx, "", next); err != nil {
+		settled, settleErr := p.settle(context.WithoutCancel(ctx))
+		return settled, errors.Join(err, settleErr)
+	}
+	return p.arrive(ctx, s)
+}
+
+// arrive records a change whose default sign-in is written and removes the copy
+// it was made from.
+func (p *Poller) arrive(ctx context.Context, s *state) (*state, error) {
+	arrived := &state{Active: s.Next, Login: s.NextLogin}
+	if arrived.Active == "" {
+		return nil, errors.Join(os.Remove(p.stateFile()), p.SignIns.Write(ctx, p.place(""), nil))
+	}
+	if err := p.save(arrived); err != nil {
+		return s, err
+	}
+	return arrived, p.SignIns.Write(ctx, p.place(arrived.Active), nil)
+}
+
+// used is a window's percentage at now, which is 0 after its reset.
+func used(percentage *float64, resetsAt *int64, now time.Time) float64 {
+	if percentage == nil || resetsAt == nil || now.Unix() >= *resetsAt {
+		return 0
+	}
+	return *percentage
+}
+
+func sevenDay(a account.Account, now time.Time) float64 {
+	return used(a.SevenDayUsed, a.SevenDayResetsAt, now)
+}
+
+func exhausted(a account.Account, now time.Time) bool {
+	return used(a.FiveHourUsed, a.FiveHourResetsAt, now) >= fiveHourLimit || sevenDay(a, now) >= sevenDayLimit
+}
+
+// expired reports whether the account must sign in again.
+func expired(a account.Account, now time.Time) bool {
+	return a.Status == account.StatusLoginRequired || a.LoginExpiresAt != nil && now.Unix() >= *a.LoginExpiresAt
+}
+
+// best is the account with the most quota left per hour until its 7 days
+// reset, so that quota about to lapse is used first.
+func best(accounts []account.Account, now time.Time) (account.Account, bool) {
+	var chosen account.Account
+	highest := -1.0
+	for _, a := range accounts {
+		if a.Auth != account.AuthOAuth || a.Status != account.StatusOK || expired(a, now) || exhausted(a, now) {
+			continue
+		}
+		hours := 7 * 24.0
+		if a.SevenDayResetsAt != nil && *a.SevenDayResetsAt > now.Unix() {
+			hours = max(time.Unix(*a.SevenDayResetsAt, 0).Sub(now).Hours(), 1)
+		}
+		if score := (100 - sevenDay(a, now)) / hours; score > highest {
+			chosen, highest = a, score
+		}
+	}
+	return chosen, highest >= 0
+}
+
+// decide returns the account to change to and why. An empty reason means that
+// the active one stays.
+func decide(accounts []account.Account, active string, pinned bool, now time.Time) (account.Account, string) {
+	target, ok := best(accounts, now)
+	if !ok || target.Dir == active {
+		return account.Account{}, ""
+	}
+	for _, a := range accounts {
+		if a.Dir != active {
+			continue
+		}
+		switch {
+		case expired(a, now):
+			return target, "sign-in expired"
+		case exhausted(a, now):
+			return target, "quota nearly used up"
+		case !pinned && sevenDay(a, now)-sevenDay(target, now) >= balanceGap:
+			return target, "balance"
+		}
+		return account.Account{}, ""
+	}
+	return target, "no active account"
+}
+
+// Rotate changes the account in use when the stored quota asks for it.
+func (p *Poller) Rotate(ctx context.Context) error {
+	return p.update(ctx, func(s *state, accounts []account.Account) (string, bool, error) {
+		if s == nil {
+			return "", false, nil
+		}
+		target, reason := decide(accounts, s.Active, s.Pinned, p.Clock.Now())
+		if reason == "" {
+			return s.Active, s.Pinned, nil
+		}
+		log.FromContext(ctx).Info("changing the account in use", "account", target.Name, "reason", reason)
+		return target.Dir, false, nil
+	})
+}
+
+// Switch puts a in use until its quota is nearly used up, or the best account
+// when a is nil.
+func (p *Poller) Switch(ctx context.Context, a *account.Account) error {
+	return p.update(ctx, func(s *state, accounts []account.Account) (string, bool, error) {
+		if s == nil {
+			return "", false, ErrNotEnabled
+		}
+		if a == nil {
+			target, ok := best(accounts, p.Clock.Now())
+			if !ok {
+				return "", false, ErrNoAccount
+			}
+			return target.Dir, false, nil
+		}
+		if a.Auth != account.AuthOAuth {
+			return "", false, fmt.Errorf("account %q uses a token and takes no part in switching; sign in with baton login %q first", a.Name, a.Name)
+		}
+		if expired(*a, p.Clock.Now()) {
+			return "", false, fmt.Errorf("account %q must sign in again first, with baton login %q", a.Name, a.Name)
+		}
+		return a.Dir, true, nil
+	})
+}
+
+// Disable puts the original sign-in back.
+func (p *Poller) Disable(ctx context.Context) error {
+	err := p.update(ctx, func(*state, []account.Account) (string, bool, error) { return "", false, nil })
+	if !errors.Is(err, errForeign) {
+		return err
+	}
+	lock, err := p.lockSwitch(ctx)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	return p.abandon(ctx)
+}
+
+// abandon turns switching off after the default sign-in was changed outside
+// baton. A new sign-in stays; after a sign-out the original one returns.
+func (p *Poller) abandon(ctx context.Context) error {
+	current, err := p.SignIns.Read(ctx, "")
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		original, err := p.SignIns.Read(ctx, p.place(""))
+		if err != nil {
+			return err
+		}
+		if err := p.SignIns.Write(ctx, "", original); err != nil {
+			return err
+		}
+	}
+	return errors.Join(p.SignIns.Write(ctx, p.place(""), nil), os.Remove(p.stateFile()))
+}
+
+// Enable keeps the default sign-in as the original and puts the best account in
+// use.
+func (p *Poller) Enable(ctx context.Context) error {
+	lock, err := p.lockSwitch(ctx)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	s, err := p.settle(ctx)
+	if err == nil && s != nil {
+		_, err = p.shared(ctx, s)
+		if err == nil {
+			return nil
+		}
+	}
+	if err != nil && !errors.Is(err, errForeign) {
+		return err
+	}
+	accounts, listErr := p.Store.List(ctx)
+	if listErr != nil {
+		return listErr
+	}
+	target, ok := best(accounts, p.Clock.Now())
+	if !ok {
+		return ErrNoAccount
+	}
+	if err != nil {
+		if err := p.abandon(ctx); err != nil {
+			return err
+		}
+	}
+	current, err := p.SignIns.Read(ctx, "")
+	if err != nil {
+		return err
+	}
+	if left := current.AccessExpiresAt().Sub(p.Clock.Now()); current != nil && left > 0 && left < renewalMargin {
+		return errRenewing
+	}
+	_, err = p.change(ctx, &state{Login: current.LoginExpiresAt()}, target.Dir)
+	return err
+}
+
+// Moved puts the sign-in in directory to in use when the one of directory from
+// is, because the account signed in again. An empty to means that the account
+// takes no part any more. The sign-in of from is in its own directory after.
+func (p *Poller) Moved(ctx context.Context, from, to string) error {
+	lock, err := p.lockSwitch(ctx)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	s, err := p.settle(ctx)
+	if err != nil || s == nil || s.Active != from {
+		return err
+	}
+	if to == "" {
+		accounts, err := p.Store.List(ctx)
+		if err != nil {
+			return err
+		}
+		// Without another account the original sign-in returns.
+		if target, ok := best(accounts, p.Clock.Now()); ok && target.Dir != from {
+			to = target.Dir
+		}
+	}
+	pinned := s.Pinned
+	if s, err = p.change(ctx, s, to); err == nil && s != nil && pinned {
+		s.Pinned = true
+		err = p.save(s)
+	}
+	return err
+}
+
+func (p *Poller) lockSwitch(ctx context.Context) (*filelock.Lock, error) {
+	lock, _, err := filelock.Wait(ctx, p.file("active.lock"))
+	return lock, err
+}
+
+// update changes to the account that choose returns. It does not while a
+// session may be renewing the sign-in in use: the renewal would then overwrite
+// the next account's.
+func (p *Poller) update(ctx context.Context, choose func(*state, []account.Account) (dir string, pin bool, err error)) error {
+	for attempt := 0; ; attempt++ {
+		renewing, err := p.tryUpdate(ctx, choose)
+		if err != nil || renewing == nil {
+			return err
+		}
+		if attempt > 0 {
+			return errRenewing
+		}
+		// A query renews the sign-in when it is time to. It takes the account's
+		// lock before the switch lock, so the switch lock is free here.
+		if err := p.Refresh(ctx, *renewing); err != nil && !errors.Is(err, quota.ErrLoginRequired) {
+			return err
+		}
+	}
+}
+
+func (p *Poller) tryUpdate(ctx context.Context, choose func(*state, []account.Account) (string, bool, error)) (renewing *account.Account, err error) {
+	lock, err := p.lockSwitch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	accounts, err := p.Store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s, err := p.settle(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dir, pin, err := choose(s, accounts)
+	if err != nil || s == nil {
+		return nil, err
+	}
+	if dir != s.Active {
+		current, err := p.shared(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+		if current.AccessExpiresAt().Sub(p.Clock.Now()) < renewalMargin {
+			for _, a := range accounts {
+				if a.Dir == s.Active && a.Status != account.StatusLoginRequired {
+					return &a, nil
+				}
+			}
+		}
+		if s, err = p.change(ctx, s, dir); err != nil || s == nil {
+			return nil, err
+		}
+	}
+	if s.Pinned != pin {
+		s.Pinned = pin
+		return nil, p.save(s)
+	}
+	return nil, nil
+}

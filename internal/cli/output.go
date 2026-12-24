@@ -1,0 +1,316 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/text/width"
+
+	"github.com/wangzw/baton/internal/account"
+	"github.com/wangzw/baton/internal/assembly"
+)
+
+const expiryWarning = 14 * 24 * time.Hour
+
+// listing is every account as --json prints it.
+type listing struct {
+	DaemonRunning bool `json:"daemon_running"`
+	// Switching says whether baton chooses the account Claude Code uses.
+	Switching bool   `json:"switching"`
+	Accounts  []view `json:"accounts"`
+}
+
+// view is one account as show --json prints it.
+type view struct {
+	Name string `json:"name"`
+	// Active marks the account that Claude Code uses while switching is on.
+	Active   bool           `json:"active"`
+	Status   account.Status `json:"status"`
+	Error    *string        `json:"error"`
+	FiveHour *windowView    `json:"five_hour"`
+	SevenDay *windowView    `json:"seven_day"`
+	// FetchedAt is when the quota was read, AttemptedAt when a query last ran.
+	FetchedAt   time.Time `json:"fetched_at"`
+	AttemptedAt time.Time `json:"attempted_at"`
+
+	Auth account.Auth `json:"auth"`
+	// These are known only for an account signed in with OAuth.
+	Email          *string    `json:"email"`
+	Organization   *string    `json:"organization"`
+	Plan           *string    `json:"plan"`
+	SignedInAt     *time.Time `json:"signed_in_at"`
+	LoginExpiresAt *time.Time `json:"login_expires_at"`
+	// These are set only for an account with a token. Claude Code does not
+	// report when a token expires, so the expiry is one year after it was set.
+	TokenSetAt           *time.Time `json:"token_set_at"`
+	TokenExpiresAt       *time.Time `json:"token_expires_at"`
+	TokenExpiryEstimated bool       `json:"token_expiry_estimated"`
+}
+
+// windowView is one quota window. UsedPercentage is null once the window has
+// been reset since the quota was read.
+type windowView struct {
+	UsedPercentage *float64  `json:"used_percentage"`
+	ResetsAt       time.Time `json:"resets_at"`
+	Reset          bool      `json:"reset"`
+}
+
+func (p *program) views(h assembly.Home, accounts []account.Account) []view {
+	all := make([]view, 0, len(accounts))
+	for _, a := range accounts {
+		all = append(all, p.view(h, a))
+	}
+	return all
+}
+
+func (p *program) view(h assembly.Home, a account.Account) view {
+	v := viewOf(a, p.now())
+	v.Active = newPoller(h, nil, nil).ActiveDir() == a.Dir
+	return v
+}
+
+func viewOf(a account.Account, now time.Time) view {
+	v := view{
+		Name:        a.Name,
+		Status:      a.Status,
+		FiveHour:    windowOf(a.FiveHourUsed, a.FiveHourResetsAt, now),
+		SevenDay:    windowOf(a.SevenDayUsed, a.SevenDayResetsAt, now),
+		FetchedAt:   time.Unix(a.FetchedAt, 0).UTC(),
+		AttemptedAt: time.Unix(a.AttemptedAt, 0).UTC(),
+		Auth:        a.Auth,
+	}
+	if a.LastError != "" {
+		v.Error = &a.LastError
+	}
+	set := time.Unix(a.TokenSetAt, 0).UTC()
+	if a.Auth == account.AuthToken {
+		expires := set.AddDate(1, 0, 0)
+		v.TokenSetAt, v.TokenExpiresAt, v.TokenExpiryEstimated = &set, &expires, true
+		return v
+	}
+	v.SignedInAt, v.Email = &set, &a.Email
+	if a.Organization != "" {
+		v.Organization = &a.Organization
+	}
+	if a.Plan != "" {
+		v.Plan = &a.Plan
+	}
+	if a.LoginExpiresAt != nil {
+		expires := time.Unix(*a.LoginExpiresAt, 0).UTC()
+		v.LoginExpiresAt = &expires
+	}
+	return v
+}
+
+func windowOf(used *float64, resetsAt *int64, now time.Time) *windowView {
+	if used == nil || resetsAt == nil {
+		return nil
+	}
+	w := &windowView{ResetsAt: time.Unix(*resetsAt, 0).UTC()}
+	if w.Reset = !now.Before(w.ResetsAt); !w.Reset {
+		w.UsedPercentage = used
+	}
+	return w
+}
+
+func writeJSON(w io.Writer, value any) error {
+	encoder := json.NewEncoder(w)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(value)
+}
+
+func (p *program) printAll(ctx context.Context, h assembly.Home, store *account.Store) error {
+	accounts, err := store.List(ctx)
+	if err != nil {
+		return err
+	}
+	if p.json {
+		return writeJSON(p.stdout, listing{DaemonRunning: h.DaemonRunning(), Switching: newPoller(h, nil, nil).Enabled(), Accounts: p.views(h, accounts)})
+	}
+	if len(accounts) == 0 {
+		_, err = fmt.Fprintln(p.stdout, "No accounts yet. Add one with: baton login NAME")
+		return err
+	}
+	return p.printTable(h, p.views(h, accounts))
+}
+
+func (p *program) printNamed(ctx context.Context, h assembly.Home, store *account.Store, name string) error {
+	a, err := store.Get(ctx, name)
+	if err != nil {
+		return err
+	}
+	if p.json {
+		return writeJSON(p.stdout, p.view(h, a))
+	}
+	return p.printTable(h, []view{p.view(h, a)})
+}
+
+func (p *program) printTable(h assembly.Home, all []view) error {
+	now := p.now()
+	rows := [][]string{{"", "NAME", "5H", "RESETS", "7D", "RESETS", "STATUS", "UPDATED"}}
+	for _, v := range all {
+		mark := ""
+		if v.Active {
+			mark = "*"
+		}
+		rows = append(rows, []string{
+			mark, v.Name, usedText(v.FiveHour), resetText(v.FiveHour, now),
+			usedText(v.SevenDay), resetText(v.SevenDay, now), statusText(v), agoText(v.FetchedAt, now),
+		})
+	}
+	if err := writeTable(p.stdout, rows); err != nil {
+		return err
+	}
+	for _, v := range all {
+		switch {
+		case v.TokenExpiresAt != nil && v.TokenExpiresAt.Sub(now) < expiryWarning:
+			p.note("note: the token of %s expires on %s; replace it with baton set-token", v.Name, tokenExpiryText(v))
+		case v.LoginExpiresAt != nil && v.LoginExpiresAt.Sub(now) < expiryWarning:
+			p.note("note: the sign-in of %s expires on %s; sign in again with baton login", v.Name, dateText(*v.LoginExpiresAt))
+		}
+	}
+	if !h.DaemonRunning() {
+		p.note("note: the daemon is not running, so the quota is not updated automatically")
+	}
+	return nil
+}
+
+func (p *program) printDetail(v view) error {
+	now := p.now()
+	stamp := func(t time.Time) string { return t.Local().Format("2006-01-02 15:04") }
+	rows := [][]string{
+		{"Name", v.Name},
+		{"Status", statusText(v)},
+		{"5 hours", windowText(v.FiveHour, now)},
+		{"7 days", windowText(v.SevenDay, now)},
+		{"Updated", stamp(v.FetchedAt) + " (" + agoText(v.FetchedAt, now) + ")"},
+		{"Last query", stamp(v.AttemptedAt)},
+	}
+	if v.Auth == account.AuthToken {
+		rows = append(rows, []string{"Token set", stamp(*v.TokenSetAt)}, []string{"Token expires", tokenExpiryText(v)})
+	} else {
+		text := func(value *string) string {
+			if value == nil {
+				return "-"
+			}
+			return *value
+		}
+		expires := "unknown"
+		if v.LoginExpiresAt != nil {
+			expires = stamp(*v.LoginExpiresAt)
+		}
+		rows = append(rows, []string{"Email", text(v.Email)}, []string{"Organization", text(v.Organization)},
+			[]string{"Plan", text(v.Plan)}, []string{"Signed in", stamp(*v.SignedInAt)}, []string{"Sign-in expires by", expires})
+	}
+	if v.Error != nil {
+		rows = append(rows, []string{"Last error", *v.Error})
+	}
+	return writeTable(p.stdout, rows)
+}
+
+func dateText(t time.Time) string { return t.Local().Format("2006-01-02") }
+
+func tokenExpiryText(v view) string {
+	return dateText(*v.TokenExpiresAt) + " (estimated: one year after it was set)"
+}
+
+func windowText(w *windowView, now time.Time) string {
+	if w == nil || w.Reset {
+		return usedText(w)
+	}
+	return usedText(w) + " used, resets " + resetText(w, now)
+}
+
+func usedText(w *windowView) string {
+	switch {
+	case w == nil:
+		return "-"
+	case w.Reset:
+		return "reset"
+	}
+	return strconv.FormatFloat(*w.UsedPercentage, 'f', -1, 64) + "%"
+}
+
+func resetText(w *windowView, now time.Time) string {
+	if w == nil || w.Reset {
+		return "-"
+	}
+	at, today := w.ResetsAt.Local(), now.Local()
+	day := func(t time.Time) string { return t.Format("2006-01-02") }
+	switch day(at) {
+	case day(today):
+		return "today " + at.Format("15:04")
+	case day(today.AddDate(0, 0, 1)):
+		return "tomorrow " + at.Format("15:04")
+	}
+	return at.Format("01-02 15:04")
+}
+
+func statusText(v view) string {
+	switch v.Status {
+	case account.StatusOK:
+		return "ok"
+	case account.StatusLoginRequired:
+		if v.Auth == account.AuthOAuth {
+			return "sign in again"
+		}
+		return "token rejected"
+	case account.StatusError:
+		return "query failed"
+	}
+	return string(v.Status)
+}
+
+func agoText(t, now time.Time) string {
+	switch elapsed := now.Sub(t); {
+	case elapsed < time.Minute:
+		return "just now"
+	case elapsed < time.Hour:
+		return fmt.Sprintf("%dm ago", int(elapsed.Minutes()))
+	case elapsed < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(elapsed.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(elapsed.Hours()/24))
+	}
+}
+
+func writeTable(w io.Writer, rows [][]string) error {
+	widths := make([]int, len(rows[0]))
+	for _, row := range rows {
+		for i, cell := range row {
+			widths[i] = max(widths[i], displayWidth(cell))
+		}
+	}
+	var text strings.Builder
+	for _, row := range rows {
+		for i, cell := range row {
+			text.WriteString(cell)
+			if i < len(row)-1 {
+				text.WriteString(strings.Repeat(" ", widths[i]-displayWidth(cell)+2))
+			}
+		}
+		text.WriteByte('\n')
+	}
+	_, err := io.WriteString(w, text.String())
+	return err
+}
+
+// displayWidth counts terminal columns, two for a wide character.
+func displayWidth(text string) int {
+	columns := 0
+	for _, r := range text {
+		switch width.LookupRune(r).Kind() {
+		case width.EastAsianWide, width.EastAsianFullwidth:
+			columns += 2
+		default:
+			columns++
+		}
+	}
+	return columns
+}

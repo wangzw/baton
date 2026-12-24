@@ -1,0 +1,535 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const goodToken = "sk-ant-oat01-good-account-token"
+
+type fixture struct {
+	t            *testing.T
+	home, claude string
+}
+
+type outcome struct {
+	status         int
+	stdout, stderr string
+}
+
+// newFixture installs a claude that answers by token: one holding "bad" is
+// rejected, any other gets a quota.
+func newFixture(t *testing.T) fixture {
+	t.Helper()
+	dir := t.TempDir()
+	reset := time.Now().Add(90 * time.Minute).Unix()
+	script := fmt.Sprintf(`#!/bin/sh
+place="${CLAUDE_SECURESTORAGE_CONFIG_DIR-$CLAUDE_CONFIG_DIR}"
+who="${place:-$HOME/.claude}/.credentials.json"
+email() { sed 's/.*"accessToken":"\([^"]*\)".*/\1/' "$who"; }
+case "$1 $2" in
+"auth login")
+	[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 9
+	echo "open https://example.invalid/sign-in"; echo "$*" >> "%[1]s/logins"
+	read answer; [ -n "$answer" ] || exit 1
+	printf '{"claudeAiOauth":{"accessToken":"%%s","expiresAt":4102444800000,"refreshTokenExpiresAt":%%s}}' "$answer" "$(printf %%s "$answer" | cksum | sed 's/ .*/000/')" > "$who"; exit;;
+"auth status")
+	[ -f "$who" ] || { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; }
+	printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%%s","orgId":"o1","orgName":"Org","subscriptionType":"team","loginExpiresAt":"2099-01-23T06:18:26.763Z"}' "$(email)"; exit;;
+"auth logout") echo "$(email)" >> "%[1]s/logouts"; rm "$who"; exit;;
+esac
+if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+	[ -f "$who" ] && ! grep -q noquota "$who" || { echo '{"type":"result","is_error":true,"result":"Not logged in"}'; exit 1; }
+fi
+case "$CLAUDE_CODE_OAUTH_TOKEN" in
+*bad*) echo '{"type":"result","is_error":true,"result":"API Error: 401 Invalid bearer token"}'; exit 1;;
+esac
+echo '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.41,"resetsAt":%[2]d},"seven_day":{"utilization":0.24,"resetsAt":%[2]d}}}}'
+echo '{"type":"result","is_error":false,"result":"ok"}'
+`, dir, reset)
+	claude := filepath.Join(dir, "claude")
+	if err := os.WriteFile(claude, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(dir, "a home?#%")
+	// Without a Keychain, baton and Claude Code keep sign-ins in files.
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nexit 44\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("HOME", filepath.Join(dir, "user"))
+	t.Setenv("BATON_HOME", home)
+	t.Setenv("BATON_CLAUDE", claude)
+	return fixture{t: t, home: home, claude: claude}
+}
+
+func (f fixture) run(stdin string, args ...string) outcome {
+	f.t.Helper()
+	var stdout, stderr bytes.Buffer
+	status := Main(context.Background(), args, strings.NewReader(stdin), &stdout, &stderr)
+	return outcome{status, stdout.String(), stderr.String()}
+}
+
+func (f fixture) must(stdin string, args ...string) outcome {
+	f.t.Helper()
+	got := f.run(stdin, args...)
+	if got.status != 0 {
+		f.t.Fatalf("%v: status %d\n%s%s", args, got.status, got.stdout, got.stderr)
+	}
+	return got
+}
+
+func (f fixture) refused(want, stdin string, args ...string) {
+	f.t.Helper()
+	got := f.run(stdin, args...)
+	if got.status != 1 || !strings.Contains(got.stderr, want) || strings.Count(got.stderr, want) != 1 {
+		f.t.Errorf("%v: status %d, stderr %q, want %q once", args, got.status, got.stderr, want)
+	}
+}
+
+func TestAccountLifecycle(t *testing.T) {
+	f := newFixture(t)
+	if got := f.must("", "list"); !strings.Contains(got.stdout, "No accounts yet") {
+		t.Errorf("empty list: %q", got.stdout)
+	}
+	got := f.must(goodToken[:10]+"\n"+goodToken[10:]+"\n", "add", "--token-file", "-", "main")
+	for _, want := range []string{"main", "41%", "24%", "ok", "just now"} {
+		if !strings.Contains(got.stdout, want) {
+			t.Errorf("add output lacks %q:\n%s", want, got.stdout)
+		}
+	}
+	f.refused("account name already exists", "sk-ant-oat01-x", "add", "--token-file", "-", "main")
+	f.refused("already used by account \"main\"", goodToken, "add", "--token-file", "-", "spare")
+	f.must("sk-ant-oat01-second", "add", "--token-file", "-", "spare")
+	f.must("sk-ant-oat01-third", "set-token", "--token-file", "-", "spare")
+	f.refused("nothing was saved", "sk-ant-oat01-bad", "set-token", "--token-file", "-", "spare")
+	f.must("", "refresh")
+	f.must("", "refresh", "spare")
+	f.refused("account not found", "", "refresh", "missing")
+
+	var all listing
+	if err := json.Unmarshal([]byte(f.must("", "list", "--json").stdout), &all); err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Accounts) != 2 || all.DaemonRunning || *all.Accounts[0].FiveHour.UsedPercentage != 41 {
+		t.Errorf("listing = %+v", all)
+	}
+	if got := f.must("", "show", "spare"); !strings.Contains(got.stdout, "estimated: one year") {
+		t.Errorf("show: %s", got.stdout)
+	}
+	f.must("", "remove", "spare")
+	f.refused("account not found", "", "show", "spare")
+	if got := f.accountDirs(); got != 1 {
+		t.Errorf("%d account directories remain, want 1", got)
+	}
+}
+
+func (f fixture) accountDirs() int {
+	f.t.Helper()
+	entries, err := os.ReadDir(filepath.Join(f.home, "accounts"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	count := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			count++
+		}
+	}
+	return count
+}
+
+func (f fixture) recorded(name string) string {
+	content, _ := os.ReadFile(filepath.Join(filepath.Dir(f.claude), name))
+	return string(content)
+}
+
+func TestLogin(t *testing.T) {
+	f := newFixture(t)
+	got := f.must("a@x.test\n", "login", "--json", "main")
+	var v view
+	if err := json.Unmarshal([]byte(got.stdout), &v); err != nil {
+		t.Fatalf("%v\n%s", err, got.stdout)
+	}
+	if v.Auth != "oauth" || *v.Email != "a@x.test" || *v.Organization != "Org" || *v.Plan != "team" ||
+		v.LoginExpiresAt.Year() != 2099 || v.TokenExpiresAt != nil || *v.FiveHour.UsedPercentage != 41 {
+		t.Errorf("view = %s", got.stdout)
+	}
+	if !strings.Contains(got.stderr, "https://example.invalid/sign-in") {
+		t.Errorf("the sign-in address was not shown: %q", got.stderr)
+	}
+	f.must("", "refresh", "main")
+	if got := f.must("", "show", "main"); !strings.Contains(got.stdout, "a@x.test") {
+		t.Errorf("show: %s", got.stdout)
+	}
+
+	// Another account's sign-in must neither replace this one nor be added twice.
+	f.refused("belongs to a@x.test", "b@x.test\n", "login", "main")
+	f.refused("already used by account \"main\"", "a@x.test\n", "login", "other")
+	f.refused("the sign-in failed", "\n", "login", "main")
+	f.must("", "refresh", "main")
+
+	f.must("a@x.test\n", "login", "main")
+	if logins := f.recorded("logins"); !strings.HasSuffix(logins, "--email a@x.test\n") {
+		t.Errorf("logins = %q", logins)
+	}
+	if got := f.accountDirs(); got != 1 {
+		t.Errorf("%d account directories, want 1", got)
+	}
+	f.must("", "refresh", "main")
+	f.must("", "remove", "main")
+	if got, want := f.recorded("logouts"), "b@x.test\na@x.test\na@x.test\na@x.test\n"; got != want {
+		t.Errorf("signed out %q, want %q", got, want)
+	}
+	if got := f.accountDirs(); got != 0 {
+		t.Errorf("%d account directories remain", got)
+	}
+}
+
+// signIn is how the fake claude stores the sign-in of an email address.
+func signIn(email string, login int64) string {
+	return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"%s","expiresAt":4102444800000,"refreshTokenExpiresAt":%d},"mcpOAuth":{"kept":1}}`, email, login)
+}
+
+func (f fixture) defaultSignIn() string {
+	content, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".claude", ".credentials.json"))
+	return string(content)
+}
+
+func (f fixture) setDefault(email string, login int64) {
+	f.t.Helper()
+	dir := filepath.Join(os.Getenv("HOME"), ".claude")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(signIn(email, login)), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f fixture) uses(email string) {
+	f.t.Helper()
+	got := f.defaultSignIn()
+	if !strings.Contains(got, `"accessToken":"`+email+`"`) || !strings.Contains(got, `"mcpOAuth":{"kept":1}`) {
+		f.t.Errorf("the default sign-in is %s, want %s beside the MCP sign-in", got, email)
+	}
+}
+
+func TestSwitching(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must(goodToken, "add", "--token-file", "-", "token")
+	f.refused("switching is off", "", "switch")
+	f.refused("no signed-in account", "", "enable")
+	f.uses("own@x.test")
+	f.must("a@x.test\n", "login", "a")
+	f.must("b@x.test\n", "login", "b")
+
+	f.must("", "enable")
+	f.must("", "switch", "b")
+	f.uses("b@x.test")
+	if got := f.must("", "list"); !strings.Contains(got.stdout, "*  b") {
+		t.Errorf("list does not mark the account in use:\n%s", got.stdout)
+	}
+	f.refused("takes no part in switching", "", "switch", "token")
+	f.must("", "refresh")
+	f.must("", "switch", "a")
+	f.uses("a@x.test")
+	f.must("", "refresh")
+
+	// The account in use may sign in again, change to a token and be removed.
+	f.must("a@x.test\n", "login", "a")
+	f.uses("a@x.test")
+	f.must("", "refresh", "a")
+	f.must("sk-ant-oat01-a", "set-token", "--token-file", "-", "a")
+	f.uses("b@x.test")
+	f.must("", "remove", "b")
+	f.uses("own@x.test")
+	if got, want := f.recorded("logouts"), "a@x.test\na@x.test\nb@x.test\n"; got != want {
+		t.Errorf("signed out %q, want %q", got, want)
+	}
+	f.refused("switching is off", "", "switch")
+}
+
+func TestDisableRestoresTheOriginalSignIn(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("", "enable")
+	f.must("", "enable")
+	f.uses("a@x.test")
+	f.must("", "disable")
+	f.uses("own@x.test")
+	f.must("", "refresh", "a")
+}
+
+func TestASignInOutsideBatonIsKept(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("b@x.test\n", "login", "b")
+	f.must("", "enable")
+	f.must("", "switch", "a")
+	f.setDefault("new@x.test", 3_500_000_000_000)
+	f.refused("changed outside baton", "", "switch", "b")
+	f.uses("new@x.test")
+	f.must("", "disable")
+	f.uses("new@x.test")
+	f.must("", "refresh", "b")
+}
+
+func TestASignInWithoutQuotaIsUndone(t *testing.T) {
+	f := newFixture(t)
+	f.refused("nothing was saved", "noquota@x.test\n", "login", "a")
+	if f.recorded("logouts") != "noquota@x.test\n" || f.accountDirs() != 0 {
+		t.Errorf("signed out %q, %d directories", f.recorded("logouts"), f.accountDirs())
+	}
+}
+
+func TestSwitchingBetweenTokenAndLogin(t *testing.T) {
+	f := newFixture(t)
+	f.must(goodToken, "add", "--token-file", "-", "a")
+	f.must("a@x.test\n", "login", "a")
+	if got := f.must("", "show", "--json", "a"); !strings.Contains(got.stdout, `"auth": "oauth"`) {
+		t.Errorf("after login: %s", got.stdout)
+	}
+	f.must(goodToken, "set-token", "--token-file", "-", "a")
+	got := f.must("", "show", "--json", "a")
+	if !strings.Contains(got.stdout, `"auth": "token"`) || !strings.Contains(got.stdout, `"email": null`) {
+		t.Errorf("after set-token: %s", got.stdout)
+	}
+	if f.recorded("logouts") != "a@x.test\n" || f.accountDirs() != 1 {
+		t.Errorf("signed out %q, %d directories", f.recorded("logouts"), f.accountDirs())
+	}
+}
+
+func TestARejectedTokenIsNotSaved(t *testing.T) {
+	f := newFixture(t)
+	f.refused("nothing was saved", "sk-ant-oat01-bad", "add", "--token-file", "-", "a")
+	if got := f.must("", "list"); !strings.Contains(got.stdout, "No accounts yet") {
+		t.Errorf("list: %s", got.stdout)
+	}
+	if got := f.accountDirs(); got != 0 {
+		t.Errorf("%d account directories remain", got)
+	}
+}
+
+func TestRefusedInput(t *testing.T) {
+	f := newFixture(t)
+	f.refused("this is an API key", "sk-ant-api03-x", "add", "--token-file", "-", "a")
+	f.refused("the token is empty", " \n", "add", "--token-file", "-", "a")
+	f.refused("standard input is not a terminal", "", "add", "a")
+	f.refused("start or end with a space", "", "add", " a")
+	f.refused("cannot be displayed", "", "add", "a\x1b[31m")
+	f.refused("--interval must be at least", "", "daemon", "--interval", "1m")
+	f.refused("not found; set its path", "", "refresh", "--claude", "no-such-claude")
+	for _, args := range [][]string{{"nonsense"}, {"add"}, {"list", "--nonsense"}} {
+		if got := f.run("", args...); got.status == 0 || got.stderr == "" {
+			t.Errorf("%v: status %d, stderr %q", args, got.status, got.stderr)
+		}
+	}
+}
+
+func TestSecretsStayPrivate(t *testing.T) {
+	f := newFixture(t)
+	out := f.must(goodToken, "add", "--token-file", "-", "a")
+	out.stdout += f.must("", "list", "--json").stdout + f.must("", "show", "--json", "a").stdout
+	if strings.Contains(out.stdout+out.stderr, goodToken) {
+		t.Error("the token was printed")
+	}
+	err := filepath.WalkDir(f.home, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if top := filepath.Dir(path) == f.home || path == f.home; top && info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s has mode %v", path, info.Mode())
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		content, err := os.ReadFile(path)
+		if bytes.Contains(content, []byte(goodToken)) {
+			t.Errorf("%s holds the token in clear text", path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestALostKeyIsNotReplaced(t *testing.T) {
+	f := newFixture(t)
+	f.must(goodToken, "add", "--token-file", "-", "a")
+	if err := os.Rename(filepath.Join(f.home, "key"), filepath.Join(f.home, "key.moved")); err != nil {
+		t.Fatal(err)
+	}
+	f.refused("is missing, so the saved tokens", "", "list")
+}
+
+func TestConcurrentFirstUse(t *testing.T) {
+	f := newFixture(t)
+	var group sync.WaitGroup
+	for i := range 6 {
+		group.Go(func() {
+			got := f.run(fmt.Sprintf("sk-ant-oat01-%d", i), "add", "--token-file", "-", fmt.Sprint("a", i))
+			if got.status != 0 {
+				t.Errorf("add %d: %s", i, got.stderr)
+			}
+		})
+	}
+	group.Wait()
+	if got := f.must("", "list"); strings.Count(got.stdout, " ok ") != 6 {
+		t.Errorf("list:\n%s", got.stdout)
+	}
+}
+
+func TestDaemon(t *testing.T) {
+	f := newFixture(t)
+	f.must(goodToken, "add", "--token-file", "-", "a")
+	// The log goes to the process's standard error, not to the writer Main gets.
+	logFile, err := os.Create(filepath.Join(t.TempDir(), "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := os.Stderr
+	os.Stderr = logFile
+	t.Cleanup(func() { os.Stderr = original; _ = logFile.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan outcome, 1)
+	go func() {
+		var stdout, stderr bytes.Buffer
+		status := Main(ctx, []string{"daemon", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		done <- outcome{status, stdout.String(), stderr.String()}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(f.must("", "list", "--json").stdout, `"daemon_running": true`) {
+		if time.Now().After(deadline) {
+			t.Fatal("the daemon did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	f.refused("the daemon is already running", "", "daemon")
+	f.must("", "refresh", "a")
+	cancel()
+	select {
+	case got := <-done:
+		content, err := os.ReadFile(logFile.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		output := string(content)
+		if got.status != 0 || got.stderr != "" || strings.Contains(output, goodToken) {
+			t.Errorf("daemon: status %d, stderr %q, log\n%s", got.status, got.stderr, output)
+		}
+		for line := range strings.Lines(output) {
+			if !json.Valid([]byte(line)) {
+				t.Errorf("log line is not JSON: %s", line)
+			}
+		}
+		if !strings.Contains(output, "daemon started") {
+			t.Errorf("log lacks the start record: %s", output)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the daemon did not stop")
+	}
+}
+
+func TestJSONFromEveryCommand(t *testing.T) {
+	f := newFixture(t)
+	decode := func(text string) map[string]any {
+		t.Helper()
+		var value map[string]any
+		if err := json.Unmarshal([]byte(text), &value); err != nil {
+			t.Fatalf("not one JSON object: %v\n%s", err, text)
+		}
+		return value
+	}
+	for _, c := range []struct {
+		stdin string
+		key   string
+		want  any
+		args  []string
+	}{
+		{goodToken, "name", "a", []string{"add", "--json", "--token-file", "-", "a"}},
+		{"sk-ant-oat01-next", "name", "a", []string{"set-token", "--json", "--token-file", "-", "a"}},
+		{"", "status", "ok", []string{"refresh", "--json", "a"}},
+		{"", "daemon_running", false, []string{"refresh", "--json"}},
+		{"", "daemon_running", false, []string{"list", "--json"}},
+		{"", "name", "a", []string{"show", "--json", "a"}},
+		{"", "removed", "a", []string{"remove", "--json", "a"}},
+		{"", "version", Version, []string{"version", "--json"}},
+	} {
+		got := f.must(c.stdin, c.args...)
+		if value := decode(got.stdout)[c.key]; value != c.want || got.stderr != "" {
+			t.Errorf("%v: %s = %v, stderr %q", c.args, c.key, value, got.stderr)
+		}
+	}
+	if got := f.must("", "list", "--json"); !strings.Contains(got.stdout, `"accounts": []`) {
+		t.Errorf("empty list: %s", got.stdout)
+	}
+	got := f.run("", "show", "--json", "a")
+	if got.status != 1 || got.stdout != "" || decode(got.stderr)["error"] != "account not found" {
+		t.Errorf("failure: %+v", got)
+	}
+}
+
+func TestAResetWindowHidesItsOldPercentage(t *testing.T) {
+	used, resetsAt := 80.0, int64(1000)
+	if w := windowOf(&used, &resetsAt, time.Unix(999, 0)); w.Reset || *w.UsedPercentage != 80 {
+		t.Errorf("before the reset: %+v", w)
+	}
+	w := windowOf(&used, &resetsAt, time.Unix(1000, 0))
+	if !w.Reset || w.UsedPercentage != nil || usedText(w) != "reset" {
+		t.Errorf("after the reset: %+v", w)
+	}
+	if windowOf(nil, nil, time.Now()) != nil {
+		t.Error("a missing window is not nil")
+	}
+}
+
+func TestTableAlignsWideCharacters(t *testing.T) {
+	var out bytes.Buffer
+	if err := writeTable(&out, [][]string{{"\u540d\u79f0", "x"}, {"abcd", "y"}, {"a", "z"}}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "\u540d\u79f0  x\nabcd  y\na     z\n"; out.String() != want {
+		t.Errorf("got\n%swant\n%s", out.String(), want)
+	}
+}
+
+func TestLoginNamesTheAccount(t *testing.T) {
+	f := newFixture(t)
+	if got := f.must("a@x.test\n", "login", "--email", "A@X.test", "a"); !strings.Contains(got.stderr, "Signed in as a@x.test (Org)") {
+		t.Errorf("the account is not named: %q", got.stderr)
+	}
+	if got := f.must("a@x.test\n", "login", "--json", "a"); strings.Contains(got.stderr, "Signed in as") {
+		t.Errorf("--json prints a note: %q", got.stderr)
+	}
+	f.refused("you signed in as c@x.test (Org), not as b@x.test", "c@x.test\n", "login", "--email", "b@x.test", "b")
+	f.refused("account not found", "", "show", "b")
+	if got := f.accountDirs(); got != 1 {
+		t.Errorf("%d account directories, want 1", got)
+	}
+	if !strings.HasSuffix(f.recorded("logouts"), "c@x.test\n") {
+		t.Errorf("signed out %q", f.recorded("logouts"))
+	}
+}

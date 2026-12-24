@@ -1,0 +1,9 @@
+ALTER TABLE accounts ADD COLUMN auth TEXT NOT NULL DEFAULT 'token';
+
+ALTER TABLE accounts ADD COLUMN email TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE accounts ADD COLUMN organization TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE accounts ADD COLUMN plan TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE accounts RENAME COLUMN token_expires_at TO login_expires_at;
