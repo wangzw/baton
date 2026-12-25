@@ -48,18 +48,25 @@ baton disable    # stop switching and restore the original sign-in
 
 Run `claude` as usual. `baton` replaces Claude Code's default sign-in, so running sessions need no restart once you have [let them continue](#letting-sessions-continue); on macOS they move to the new account after about 30 seconds. Session history, settings, plugins and MCP server sign-ins stay the same.
 
-After each round of queries the daemon checks the current account and switches when any of these is true:
+After each round of queries the daemon looks at the account in use and switches when any of these is true:
 
 - The account has used 90% of its 5-hour quota or 95% of its 7-day quota. You can [change these limits](#settings-of-an-account) for each account.
+- At the rate your sessions use it, the account would reach one of these limits within 6 minutes.
 - Its sign-in has expired.
-- The 5-hour load of another account is at least 30 points lower.
-- The best account, as described below, has used at least 20 percentage points less of its 7-day quota and its 5-hour load is not higher.
+- Another account is better to use by a clear margin, as described below, and the last switch was at least 15 minutes ago.
 
-The 5-hour load is the percentage used multiplied by the part of the 5 hours that is left. An account at 80% that resets in 20 minutes has a load of about 5, and one at 40% that resets in 4 hours has a load of 32. The limit applies to the percentage itself.
+The last one does not apply to an account you chose with `baton switch NAME`.
 
-The last two do not apply to an account you chose with `baton switch NAME`. Smaller differences are accepted, because every switch costs prompt cache.
+`baton` takes the rate of your sessions from its own queries. While another account could take over, it queries the account in use every 5 minutes, and more often the less room the account has left, up to once a minute, so that many sessions starting at once are noticed before the quota is gone. In each round it queries the account in use first and decides at once, so that a slow query of another account does not delay a switch.
 
-To pick the best account of the group, `baton` looks at the 5-hour load first. It takes the accounts below both limits and leaves out those whose load is at least 30 points above the lowest one. Among the rest it picks the highest remaining 7-day quota divided by the time until that quota resets, so quota that is about to lapse is used first. If no account is below both limits, it does not switch.
+To compare two accounts, `baton` works out two numbers for each:
+
+- The 7-day quota it expects the account to have left when it resets, if the account gets an even share of your use until then. Your use is what your sessions used in the last 7 days, divided by the number of accounts that take part in switching. While you use little, this is mostly the quota the account has left, so the accounts are used evenly. When you use nearly all of it, the account that resets first comes first, so that quota about to lapse is used. Quota that the other account could not use up before its reset does not count, and neither does quota that an account is expected to lack.
+- The 5-hour quota the account would lack before it resets, if it served your sessions alone at their mean rate of the last hour. This is nothing for an account that can go on until its reset.
+
+It switches for balance when another account is expected to have 20 percentage points more of its 7-day quota left, or would lack 40 points less of its 5-hour quota, or both together amount to as much, such as 10 points of the first and 20 of the second. The two are added, so a disadvantage in one counts against an advantage in the other. Smaller differences are accepted, because every switch may cost prompt cache.
+
+The account that follows must be able to serve for 15 minutes, at the rate of your sessions or at 1 point of the 5-hour quota a minute if they use less. When the account in use runs out and no other can, the one that lasts longest follows, provided it lasts at least 1.5 times as long as the one in use. An account with less than 5 points of its 5-hour quota or 2 points of its 7-day quota below its limits follows only an account that has reached a limit or lost its sign-in, and `baton enable` and `baton switch` choose it only when there is no other. An account whose latest query failed can still follow for 15 minutes after its last successful query. If no account qualifies, `baton` does not switch.
 
 `baton` compares percentages and does not know that plans differ in size. Only accounts registered with `baton login` take part; accounts added with a `setup-token` token do not.
 
@@ -84,7 +91,7 @@ baton set shared --max-7d 60            # leave it at 60% of its 7 days
 baton set old --switching off           # only query its quota
 ```
 
-- `--switching` is `auto` by default. A `reserve` account is used when no `auto` account of the group is below its limits, and left as soon as one is again. An account that is `off` is never chosen by `baton`.
+- `--switching` is `auto` by default. A `reserve` account is used when no `auto` account of the group can follow, and left as soon as one can serve for 15 minutes again. An account in use that you set to `off` is left as soon as another one has room. An account that is `off` is never chosen by `baton`.
 - `--group` is `default` for a new account; `baton login NAME --group GROUP` puts it into another one from the start. Automatic switching never leaves a group, even when all its accounts are used up.
 - `--max-5h` and `--max-7d` are the percentages at which `baton` leaves the account, 90 and 95 by default.
 
@@ -155,9 +162,9 @@ Some options can also be set through environment variables: `BATON_HOME`, `BATON
 
 ## How the quota is read
 
-Each query runs `claude -p` once with the account's token or sign-in and reads the 5-hour and 7-day windows from the `rate_limit_event` in the output. Every query is a real model request that uses a little quota, which is why the interval cannot be shorter than 5 minutes.
+Each query runs `claude -p` once with the account's token or sign-in and reads the 5-hour and 7-day windows from the `rate_limit_event` in the output. Every query is a real model request that uses a little quota, which is why the interval cannot be shorter than 5 minutes. Only the account in use is queried more often, and every 5 minutes even with a longer interval, as described under [Automatic account switching](#automatic-account-switching). `baton` keeps the results of the last 8 days to work out how fast and how evenly the accounts are used.
 
-When a query fails, `baton` keeps the last known quota and retries after 5 minutes, then doubles the wait each time up to 30 minutes, or up to the query interval if that is longer. After a success the normal interval applies again. An account whose token or sign-in is no longer valid is not queried on schedule until you replace the token, sign in again or `refresh` it successfully. Once a window has passed its reset time, the old percentage is no longer shown, and `used_percentage` is `null` in JSON.
+When a query fails, `baton` keeps the last known quota and retries after 5 minutes, then doubles the wait each time up to 30 minutes, or up to the query interval if that is longer. For the account in use the first retry comes as soon as its next query would have. After a success the normal interval applies again. An account whose token or sign-in is no longer valid is not queried on schedule until you replace the token, sign in again or `refresh` it successfully. Once a window has passed its reset time, the old percentage is no longer shown, and `used_percentage` is `null` in JSON.
 
 Weekly quotas per model are not available. For accounts with a token, the email address, plan and expiry are not available either: you choose the name, `baton` cannot check which account it belongs to, and the expiry shown is an estimate of one year after the token was entered.
 

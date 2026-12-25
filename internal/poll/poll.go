@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -111,7 +112,7 @@ func (p *Poller) query(ctx context.Context, a account.Account) error {
 	}
 	now := p.Clock.Now()
 	if queryErr == nil {
-		return p.Store.SaveResult(saveCtx, a, result, now)
+		return p.Store.SaveResult(saveCtx, a, result, p.ActiveDir() == a.Dir, now)
 	}
 	status := account.StatusError
 	if errors.Is(queryErr, quota.ErrLoginRequired) {
@@ -160,43 +161,107 @@ func (p *Poller) ask(ctx context.Context, a account.Account) (quota.Result, erro
 	return p.Querier.Query(ctx, p.AccountDir(a), a.Token, false)
 }
 
-// due reports whether the schedule asks for a query at now.
+// due reports whether the schedule asks for a query at now. After a failure the
+// wait begins at interval, or at firstBackoff when that is shorter, and doubles
+// with every further failure.
 func due(a account.Account, interval time.Duration, now time.Time) bool {
 	wait := interval
 	switch a.Status {
 	case account.StatusLoginRequired:
 		return false
 	case account.StatusError:
-		wait = min(firstBackoff<<min(max(a.Failures-1, 0), 10), max(interval, longestBackoff))
+		wait = min(min(interval, firstBackoff)<<min(max(a.Failures-1, 0), 10), max(interval, longestBackoff))
 	}
 	return !now.Before(time.Unix(a.AttemptedAt, 0).Add(wait))
 }
 
-// RunDue queries the accounts that are due, one after another.
+// watched returns the Dir of the account in use and the time between two
+// queries of it, which is not longer than interval. The Dir is empty when no
+// account is in use or none could follow it: its quota then decides nothing.
+func (p *Poller) watched(ctx context.Context, accounts []account.Account, interval time.Duration) (string, time.Duration) {
+	s, err := p.load()
+	if err != nil || s == nil {
+		return "", interval
+	}
+	i := slices.IndexFunc(accounts, func(a account.Account) bool { return a.Dir == s.Active })
+	if i < 0 {
+		return "", interval
+	}
+	now, group := p.Clock.Now(), s.group(accounts)
+	if len(candidates(without(accounts, s.Active), group, true, now)) == 0 {
+		return "", interval
+	}
+	u, err := p.measure(ctx, accounts, group)
+	if err != nil {
+		log.FromContext(ctx).Warn("the use of the accounts could not be read", "error", err)
+		return "", interval
+	}
+	return s.Active, min(pace(accounts[i], u, now), interval)
+}
+
+// RunDue queries the accounts that are due, one after another. The account in
+// use comes first and is due sooner than interval, the sooner the closer it is
+// to a limit.
 func (p *Poller) RunDue(ctx context.Context, interval time.Duration) error {
+	return p.runDue(ctx, interval, func() {})
+}
+
+// Round queries the accounts that are due and changes the account in use when
+// the stored quota asks for it and switching is on. It decides right after the
+// query of the account in use as well, so that a query of another account,
+// which may hang, does not hold a change up.
+func (p *Poller) Round(ctx context.Context, interval time.Duration) error {
+	rotate := func() error {
+		if !p.Enabled() {
+			return nil
+		}
+		return p.Rotate(ctx)
+	}
+	// What fails after the first query fails again at the end, which reports it.
+	if err := p.runDue(ctx, interval, func() { _ = rotate() }); err != nil {
+		return err
+	}
+	return rotate()
+}
+
+// runDue calls queried after the query of the account in use.
+func (p *Poller) runDue(ctx context.Context, interval time.Duration, queried func()) error {
 	accounts, err := p.Store.List(ctx)
 	if err != nil {
 		return err
 	}
 	logger := log.FromContext(ctx)
+	inUse, sooner := p.watched(ctx, accounts, interval)
+	if i := slices.IndexFunc(accounts, func(a account.Account) bool { return inUse != "" && a.Dir == inUse }); i > 0 {
+		accounts = slices.Concat(accounts[i:i+1], accounts[:i], accounts[i+1:])
+	}
 	for _, a := range accounts {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !due(a, interval, p.Clock.Now()) {
+		interval, early := interval, time.Duration(0)
+		if inUse != "" && a.Dir == inUse {
+			// The last query ended some seconds after its round began, and the
+			// next one must not wait a whole round for that.
+			interval, early = sooner, tick/2
+		}
+		if !due(a, interval, p.Clock.Now().Add(early)) {
 			continue
 		}
-		if err := p.runOne(ctx, a, interval); err != nil {
+		if err := p.runOne(ctx, a, interval, early); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			logger.Warn("quota query failed", "account", a.Name, "error", err)
 		}
+		if inUse != "" && a.Dir == inUse {
+			queried()
+		}
 	}
 	return nil
 }
 
-func (p *Poller) runOne(ctx context.Context, a account.Account, interval time.Duration) error {
+func (p *Poller) runOne(ctx context.Context, a account.Account, interval, early time.Duration) error {
 	lock, err := p.tryLock(a)
 	if errors.Is(err, filelock.ErrHeld) {
 		return nil
@@ -212,7 +277,7 @@ func (p *Poller) runOne(ctx context.Context, a account.Account, interval time.Du
 	if err != nil {
 		return err
 	}
-	if !due(current, interval, p.Clock.Now()) {
+	if !due(current, interval, p.Clock.Now().Add(early)) {
 		return nil
 	}
 	if err := p.query(ctx, current); err != nil {
@@ -234,13 +299,7 @@ func Module(querier Querier, dir string, interval time.Duration) core.Module {
 			}
 			poller := &Poller{Store: account.NewStore(database), Querier: querier, SignIns: credential.Store{}, Dir: dir, Clock: clock.Of(reg)}
 			return loop.New(func(ctx context.Context) error {
-				if err := poller.RunDue(ctx, interval); err != nil {
-					return err
-				}
-				if !poller.Enabled() {
-					return nil
-				}
-				return poller.Rotate(ctx)
+				return poller.Round(ctx, interval)
 			}, loop.Options{Name: ModuleName, Interval: tick, RunAtStart: true, Clock: poller.Clock}), nil
 		},
 		Start: func(ctx context.Context, reg *core.Registry, instance any) error {

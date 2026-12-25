@@ -1,0 +1,413 @@
+package poll
+
+import (
+	"math"
+	"math/rand/v2"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wangzw/baton/internal/account"
+)
+
+const (
+	minutesOfFiveHours, minutesOfAWeek = 300, 7 * 24 * 60
+	// sevenPerFive is how many points of the 7 days a point of the 5 hours costs
+	// in the simulated service, unless a world says otherwise.
+	sevenPerFive = 0.25
+)
+
+// world is a service whose accounts sessions use up, watched the way the daemon
+// watches it: each minute the queries that are due, then a decision. The
+// account in use is queried at its pace and the others every 5 minutes.
+type world struct {
+	accounts []account.Account
+	group    string
+	// perFive is how many points of the 7 days a point of the 5 hours costs.
+	perFive float64
+	// five and seven are the real use, of which a reading shows whole points.
+	five, seven       []float64
+	fiveEnd, sevenEnd []int
+	readings          [][]account.Reading
+	active, since     int
+	// pinned says that a person chose the account in use.
+	pinned bool
+	use    use
+	// failing is the part of the queries that fail, which chance decides.
+	failing float64
+	chance  *rand.Rand
+}
+
+// outcome is what happened from the minute counting began.
+type outcome struct {
+	days                float64
+	changes, mostInHour int
+	// queries are those of the account in use.
+	queries int
+	// stops are the times the sessions ran out of quota, and stalled the minutes
+	// they were without. Needless stops had another account with at least 5 and 2
+	// points of room below its limits, and lesser ones with at least 1 and 1.
+	stops, needless, lesser, stalled int
+	// used is the mean of what each account had used when its 7 days reset.
+	used    []float64
+	visited []bool
+}
+
+func at(minute int) time.Time { return start.Add(time.Duration(minute) * time.Minute) }
+
+// newWorld makes accounts whose 7 days reset at the given minutes and whose 5
+// hours do not begin together. The first account of group is in use.
+func newWorld(group string, settings []account.Settings, sevenEnd []int) *world {
+	n := len(settings)
+	w := &world{
+		group: group, perFive: sevenPerFive, five: make([]float64, n), seven: make([]float64, n),
+		fiveEnd: make([]int, n), sevenEnd: slices.Clone(sevenEnd), readings: make([][]account.Reading, n),
+		chance: rand.New(rand.NewPCG(99, 1)),
+	}
+	for i, s := range settings {
+		name := string(rune('a' + i))
+		w.accounts = append(w.accounts, account.Account{
+			ID: int64(i + 1), Name: name, Dir: name, Auth: account.AuthOAuth, Status: account.StatusOK, Settings: s,
+			AttemptedAt: at(-60).Unix(),
+		})
+		w.fiveEnd[i] = 1 + minutesOfFiveHours*(2*i+1)/(2*n)
+	}
+	w.active = slices.IndexFunc(settings, func(s account.Settings) bool { return s.Group == group })
+	return w
+}
+
+func (w *world) spend(i, minute int, points float64) {
+	if w.fiveEnd[i] == 0 {
+		w.fiveEnd[i] = minute + minutesOfFiveHours
+	}
+	if w.sevenEnd[i] == 0 {
+		w.sevenEnd[i] = minute + minutesOfAWeek
+	}
+	w.five[i] += points
+	w.seven[i] += points * w.perFive
+}
+
+// left is how many points of the 5 hours the account can still give.
+func (w *world) left(i int) float64 {
+	return max(min(100-w.five[i], (100-w.seven[i])/w.perFive), 0)
+}
+
+// roomFor reports whether an account other than the one the sessions use, and
+// which baton may use, has that much room below its limits.
+func (w *world) roomFor(serving int, five, seven float64) bool {
+	for i, a := range w.accounts {
+		s := a.Settings
+		if i != serving && s.Group == w.group && s.Switching != account.SwitchingOff &&
+			w.five[i] <= s.FiveHourLimit-five && w.seven[i] <= s.SevenDayLimit-seven {
+			return true
+		}
+	}
+	return false
+}
+
+// query is one query of the account, which ends five seconds into the minute.
+func (w *world) query(i, minute int) {
+	a := &w.accounts[i]
+	a.AttemptedAt = at(minute).Unix() + 5
+	if w.failing > 0 && w.chance.Float64() < w.failing {
+		a.Status, a.Failures = account.StatusError, a.Failures+1
+		return
+	}
+	a.Status, a.Failures, a.FetchedAt = account.StatusOK, 0, at(minute).Unix()
+	w.spend(i, minute, 0)
+	five, seven := math.Floor(w.five[i]), math.Floor(w.seven[i])
+	fiveReset, sevenReset := at(w.fiveEnd[i]).Unix(), at(w.sevenEnd[i]).Unix()
+	a.FiveHourUsed, a.FiveHourResetsAt, a.SevenDayUsed, a.SevenDayResetsAt = &five, &fiveReset, &seven, &sevenReset
+	kept := w.readings[i]
+	for len(kept) > 0 && kept[0].TakenAt < at(minute-minutesOfAWeek).Unix() {
+		kept = kept[1:]
+	}
+	w.readings[i] = append(kept, account.Reading{
+		AccountID: a.ID, TakenAt: at(minute).Unix(), InUse: i == w.active,
+		FiveHourUsed: &five, FiveHourResetsAt: &fiveReset, SevenDayUsed: &seven, SevenDayResetsAt: &sevenReset,
+	})
+}
+
+// run lets sessions ask for demand, in points of the 5 hours a minute, and
+// counts what happens from the minute from on.
+func (w *world) run(demand []float64, from int) outcome {
+	out := outcome{
+		days: float64(len(demand)-from) / 1440, used: make([]float64, len(w.accounts)), visited: make([]bool, len(w.accounts)),
+	}
+	resets := make([]float64, len(w.accounts))
+	defer func() {
+		for i := range out.used {
+			out.used[i] /= max(resets[i], 1)
+		}
+	}()
+	// The sessions go on with the account they had for a minute after a change.
+	serving, follow := w.active, -1
+	stalled, changed := false, []int{}
+	for minute, asked := range demand {
+		now := at(minute)
+		for i := range w.accounts {
+			if w.fiveEnd[i] != 0 && minute >= w.fiveEnd[i] {
+				w.five[i], w.fiveEnd[i] = 0, 0
+			}
+			if w.sevenEnd[i] != 0 && minute >= w.sevenEnd[i] {
+				if minute >= from {
+					out.used[i], resets[i] = out.used[i]+w.seven[i], resets[i]+1
+				}
+				w.seven[i], w.sevenEnd[i] = 0, 0
+			}
+		}
+		if follow >= 0 && minute >= follow {
+			serving, follow = w.active, -1
+		}
+		out.visited[serving] = true
+		if given := min(asked, w.left(serving)); asked > 0 {
+			if given > 0 {
+				w.spend(serving, minute, given)
+			}
+			if short := given < asked; short && minute >= from {
+				out.stalled++
+				if !stalled {
+					out.stops++
+					switch {
+					case w.roomFor(serving, 5, 2):
+						out.needless++
+					case w.roomFor(serving, 1, 1):
+						out.lesser++
+					}
+				}
+			}
+			stalled = given < asked
+		}
+
+		fresh := false
+		sooner := pace(w.accounts[w.active], w.use, now)
+		followed := len(candidates(without(w.accounts, w.accounts[w.active].Dir), w.group, true, now)) > 0
+		for i := range w.accounts {
+			interval, early := 5*time.Minute, time.Duration(0)
+			if watched := followed && i == w.active; watched {
+				interval, early = sooner, tick/2
+			}
+			if !due(w.accounts[i], interval, now.Add(early)) {
+				continue
+			}
+			w.query(i, minute)
+			fresh = true
+			if i == w.active && minute >= from {
+				out.queries++
+			}
+		}
+		if fresh {
+			w.use = measure(w.readings, len(members(w.accounts, w.group, now)), now)
+		}
+		target, reason := decide(situation{
+			accounts: w.accounts, active: w.accounts[w.active].Dir, group: w.group, pinned: w.pinned,
+			since: at(w.since), use: w.use, now: now,
+		})
+		if reason == "" {
+			continue
+		}
+		w.active = slices.IndexFunc(w.accounts, func(a account.Account) bool { return a.Dir == target.Dir })
+		w.since, w.pinned, follow = minute, false, minute+2
+		if minute >= from {
+			out.changes++
+			changed = append(slices.DeleteFunc(changed, func(m int) bool { return minute-m >= 60 }), minute)
+			out.mostInHour = max(out.mostInHour, len(changed))
+		}
+	}
+	return out
+}
+
+// work returns what sessions ask for each minute of the given days, in points
+// of the 5 hours: three blocks on weekdays and one at the weekend, with idle,
+// light and medium stretches and short bursts. The mean is 811 points a week
+// and 16 in a working hour, times scale.
+func work(seed uint64, days int, scale float64) []float64 {
+	random := rand.New(rand.NewPCG(seed, 1))
+	demand := make([]float64, days*1440)
+	left, perHour := 0, 0.0
+	for minute := range demand {
+		day, hour := (minute/1440)%7, float64(minute%1440)/60
+		working := hour >= 15 && hour < 18
+		if day < 5 {
+			working = hour >= 9 && hour < 12 || hour >= 14 && hour < 18 || hour >= 20 && hour < 23
+		}
+		if left == 0 {
+			left = 10 + random.IntN(31)
+			switch kind := random.Float64(); {
+			case kind < 0.20:
+				perHour = 0
+			case kind < 0.75:
+				perHour = 5 + 10*random.Float64()
+			case kind < 0.95:
+				perHour = 20 + 20*random.Float64()
+			default:
+				perHour, left = 60+60*random.Float64(), 10+random.IntN(11)
+			}
+		}
+		left--
+		if working {
+			demand[minute] = perHour * scale / 60
+		}
+	}
+	return demand
+}
+
+func spread(n int) []int {
+	ends := make([]int, n)
+	for i := range ends {
+		ends[i] = int(minutesOfAWeek * (float64(i) + 0.3) / float64(n))
+	}
+	return ends
+}
+
+func alike(n int) []account.Settings {
+	return slices.Repeat([]account.Settings{account.DefaultSettings()}, n)
+}
+
+// TestWeeksOfUse checks over simulated weeks that the accounts are used evenly
+// while there is quota to spare, that the sessions do not run out while another
+// account has room, also when the 5 hours or the 7 days are too few for them,
+// and that the account in use does not change often.
+func TestWeeksOfUse(t *testing.T) {
+	const warmUp = 7 * 1440
+	for name, test := range map[string]struct {
+		accounts int
+		// week is the use of a week as a part of what the accounts have of their 7
+		// days. With hour set, the 7 days are used to 60% and a working hour asks
+		// for that part of what the accounts give of their 5 hours in an hour.
+		week, hour float64
+		days       int
+		seeds      []uint64
+		// The most changes a day and in one hour, the most minutes a day without
+		// quota, how far apart two accounts may be in what they have used of their
+		// 7 days at the reset, and the least of it.
+		aDay    float64
+		anHour  int
+		stalled float64
+		apart   float64
+		atLeast float64
+	}{
+		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 25, 0},
+		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 4, 4, 0, 25, 0},
+		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 2, 4, 400, 10, 90},
+		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6}, 8, 7, 6.4, 25, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			results := make([]outcome, len(test.seeds))
+			var runs sync.WaitGroup
+			for i, seed := range test.seeds {
+				runs.Go(func() {
+					w := newWorld(account.DefaultGroup, alike(test.accounts), spread(test.accounts))
+					// The quota of the 7 days below the limit is 380 points of the 5 hours.
+					scale := test.week * 380 * float64(test.accounts) / 811
+					if test.hour > 0 {
+						// An account gives 18 points of its 5 hours in an hour.
+						scale = test.hour * 18 * float64(test.accounts) / 16
+						w.perFive = 0.6 * 95 * float64(test.accounts) / (811 * scale)
+					}
+					results[i] = w.run(work(seed, test.days, scale), warmUp)
+				})
+			}
+			runs.Wait()
+			var total outcome
+			lowest, apart := 100.0, 0.0
+			for _, got := range results {
+				total.days, total.changes, total.queries = total.days+got.days, total.changes+got.changes, total.queries+got.queries
+				total.stops, total.needless, total.lesser, total.stalled = total.stops+got.stops, total.needless+got.needless, total.lesser+got.lesser, total.stalled+got.stalled
+				total.mostInHour = max(total.mostInHour, got.mostInHour)
+				lowest, apart = min(lowest, slices.Min(got.used)), max(apart, slices.Max(got.used)-slices.Min(got.used))
+			}
+			perDay, stalled := float64(total.changes)/total.days, float64(total.stalled)/total.days
+			t.Logf("%.2f changes a day, %d in one hour; %d stops, of which %d and %d with room elsewhere, %.1f minutes a day without quota; 7 days used %.0f at least and %.0f apart; %.0f queries of the account in use a day",
+				perDay, total.mostInHour, total.stops, total.needless, total.lesser, stalled, lowest, apart, float64(total.queries)/total.days)
+			if (total.needless+total.lesser)*10 > total.stops {
+				t.Errorf("of %d stops, %d had 5 points of room elsewhere and %d had 1", total.stops, total.needless, total.lesser)
+			}
+			if stalled > test.stalled {
+				t.Errorf("%.1f minutes a day without quota, want at most %.1f", stalled, test.stalled)
+			}
+			if perDay > test.aDay || total.mostInHour > test.anHour {
+				t.Errorf("%.2f changes a day and %d in one hour, want at most %.0f and %d", perDay, total.mostInHour, test.aDay, test.anHour)
+			}
+			if apart > test.apart || lowest < test.atLeast {
+				t.Errorf("the accounts used at least %.0f of their 7 days and up to %.0f apart, want at least %.0f and at most %.0f apart", lowest, apart, test.atLeast, test.apart)
+			}
+		})
+	}
+}
+
+// TestSuddenBursts checks that a burst of many sessions does not run the account
+// in use out of quota while another has room: also when a person chose it, when
+// the other is a reserve, when its 5 hours reset during the burst, and when
+// some queries fail.
+func TestSuddenBursts(t *testing.T) {
+	const trials = 300
+	for name, test := range map[string]struct {
+		pinned, reserve, nearReset bool
+		failing                    float64
+		// most is the most trials that may end with a needless stop.
+		most int
+	}{
+		"plain":               {false, false, false, 0, 0},
+		"chosen by a person":  {true, false, false, 0, 0},
+		"followed by reserve": {false, true, false, 0, 0},
+		"reset in the burst":  {false, false, true, 0, trials / 60},
+		"one query in 50 bad": {false, false, false, 0.02, trials / 60},
+		"one query in 10 bad": {false, false, false, 0.10, trials / 15},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			random := rand.New(rand.NewPCG(7, 1))
+			needless := 0
+			for range trials {
+				settings := alike(2)
+				if test.reserve {
+					settings[1].Switching = account.SwitchingReserve
+				}
+				w := newWorld(account.DefaultGroup, settings, []int{5000, 6000})
+				w.pinned, w.failing, w.chance = test.pinned, test.failing, rand.New(rand.NewPCG(random.Uint64(), 3))
+				w.five[0], w.fiveEnd[0] = 40+48*random.Float64(), 60+random.IntN(220)
+				w.five[1], w.fiveEnd[1] = 30*random.Float64(), 60+random.IntN(220)
+				if test.nearReset {
+					w.fiveEnd[0] = 35 + random.IntN(10)
+				}
+				w.seven[0], w.seven[1] = 30, 30
+				calm, burst := (5+25*random.Float64())/60, (150+250*random.Float64())/60
+				demand := slices.Concat(slices.Repeat([]float64{calm}, 30), slices.Repeat([]float64{burst}, 20), slices.Repeat([]float64{calm}, 10))
+				if w.run(demand, 0).needless > 0 {
+					needless++
+				}
+			}
+			t.Logf("%d of %d bursts stopped the sessions while the other account had room", needless, trials)
+			if needless > test.most {
+				t.Errorf("%d of %d bursts stopped the sessions while the other account had room, want at most %d", needless, trials, test.most)
+			}
+		})
+	}
+}
+
+// TestGroupsAreNeverCrossed checks over weeks of heavy use that baton stays in
+// the group it began in and uses a reserve only there.
+func TestGroupsAreNeverCrossed(t *testing.T) {
+	settings := alike(5)
+	settings[2].Switching = account.SwitchingReserve
+	settings[3].Group, settings[4].Group = "company", "company"
+	for group, inGroup := range map[string][]bool{
+		account.DefaultGroup: {true, true, true, false, false},
+		"company":            {false, false, false, true, true},
+	} {
+		t.Run(group, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(group, settings, spread(5))
+			got := w.run(work(3, 7, 1.5*380*2/811), 0)
+			if !slices.Equal(got.visited, inGroup) {
+				t.Errorf("accounts in use were %v, want %v", got.visited, inGroup)
+			}
+			if perDay := float64(got.changes) / got.days; perDay > 12 {
+				t.Errorf("%.1f changes a day", perDay)
+			}
+		})
+	}
+}

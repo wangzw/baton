@@ -213,6 +213,7 @@ func TestRetriesGetRarer(t *testing.T) {
 		interval time.Duration
 		want     []int64
 	}{
+		{time.Minute, []int64{1, 2, 4, 8, 16, 30, 30}},
 		{5 * time.Minute, []int64{5, 10, 20, 30, 30}},
 		{30 * time.Minute, []int64{5, 10, 20, 30, 30}},
 		{2 * time.Hour, []int64{5, 10, 20, 40, 80, 120, 120}},
@@ -225,4 +226,197 @@ func TestRetriesGetRarer(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestReadingsFollowTheAccount checks that every successful query leaves a
+// reading, that old readings are dropped, and that they go when the account or
+// its sign-in does.
+func TestReadingsFollowTheAccount(t *testing.T) {
+	q := func(context.Context, string) (quota.Result, error) { return result(7), nil }
+	with(t, q, []string{"a", "b"}, func(ctx context.Context, p *Poller, now *clockAt) {
+		count := func(name string) int {
+			readings, err := p.Store.Readings(ctx, time.Unix(0, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, found := get(t, ctx, p, name).ID, 0
+			for _, r := range readings {
+				if r.AccountID == id && *r.FiveHourUsed == 7 && !r.InUse {
+					found++
+				}
+			}
+			return found
+		}
+		kept := int64(account.ReadingsKept / time.Second)
+		for _, step := range []struct {
+			at   int64
+			want int
+		}{{2800, 1}, {6400, 2}, {2800 + kept, 3}, {2800 + kept + 3600, 3}} {
+			now.at.Store(step.at)
+			if err := p.RunDue(ctx, 30*time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			if a, b := count("a"), count("b"); a != step.want || b != step.want {
+				t.Fatalf("at %d: %d and %d readings, want %d", step.at, a, b, step.want)
+			}
+		}
+		if later, err := p.Store.Readings(ctx, time.Unix(6401, 0)); err != nil || len(later) != 4 || later[0].TakenAt > later[1].TakenAt {
+			t.Errorf("readings since 6401: %v, %+v", err, later)
+		}
+
+		same, other := account.Credential{Token: "token-b"}, account.Credential{Token: "token-other"}
+		if err := p.Store.Replace(ctx, get(t, ctx, p, "b"), "dir-b2", same, result(1), account.DefaultGroup, now.Now()); err != nil || count("b") != 3 {
+			t.Errorf("the same token in a new directory: %v, %d readings", err, count("b"))
+		}
+		if err := p.Store.Replace(ctx, get(t, ctx, p, "b"), "dir-b3", other, result(1), account.DefaultGroup, now.Now()); err != nil || count("b") != 0 {
+			t.Errorf("another token: %v, %d readings", err, count("b"))
+		}
+		a := get(t, ctx, p, "a")
+		if err := p.Store.Delete(ctx, a.ID); err != nil {
+			t.Fatal(err)
+		}
+		if readings, err := p.Store.Readings(ctx, time.Unix(0, 0)); err != nil || len(readings) != 0 {
+			t.Errorf("after the account was removed: %v, %d readings", err, len(readings))
+		}
+	})
+}
+
+// byDir answers a query by the directory of the account.
+type byDir func(dir string) (quota.Result, error)
+
+func (q byDir) Query(_ context.Context, dir, _ string, _ bool) (quota.Result, error) {
+	return q(filepath.Base(dir))
+}
+
+// TestTheAccountInUseIsWatched checks that an account that sessions use fast is
+// queried sooner, is left before it reaches its limit, and is not gone back to
+// while it has little left.
+func TestTheAccountInUseIsWatched(t *testing.T) {
+	used, queries := map[string]float64{"dir-a": 60, "dir-b": 10}, map[string]int{}
+	signedIn(t, nil, 1, 1, func(ctx context.Context, p *Poller, _ *memory, now *clockAt) {
+		p.Querier = byDir(func(dir string) (quota.Result, error) {
+			queries[dir]++
+			return result(used[dir]), nil
+		})
+		if err := p.Enable(ctx, ""); err != nil || p.ActiveDir() != "dir-a" {
+			t.Fatalf("Enable: %v, %s", err, p.ActiveDir())
+		}
+		round := func(after int64) {
+			now.at.Add(after)
+			if err := p.RunDue(ctx, 5*time.Minute); err != nil {
+				t.Fatal(err)
+			}
+		}
+		round(300)
+		used["dir-a"] = 80
+		round(300)
+		// 4 points a minute and 10 points left make two and a half minutes. The
+		// query before took some seconds of the minute between two rounds.
+		used["dir-a"] = 84
+		round(55)
+		if queries["dir-a"] != 3 || queries["dir-b"] != 2 {
+			t.Errorf("queries = %v, want 3 of the account in use and 2 of the other", queries)
+		}
+		if err := p.Rotate(ctx); err != nil || p.ActiveDir() != "dir-b" {
+			t.Fatalf("Rotate: %v, %s", err, p.ActiveDir())
+		}
+		if s, err := p.load(); err != nil || s.Since != now.Now().Unix() {
+			t.Errorf("state = %+v, %v", s, err)
+		}
+		if err := p.Rotate(ctx); err != nil || p.ActiveDir() != "dir-b" {
+			t.Errorf("Rotate went back: %v, %s", err, p.ActiveDir())
+		}
+	})
+}
+
+// TestAFailedQueryOfTheAccountInUseIsRepeatedSoon checks that after a failure
+// the account in use is queried again at its own pace, and then more rarely.
+func TestAFailedQueryOfTheAccountInUseIsRepeatedSoon(t *testing.T) {
+	queries := 0
+	signedIn(t, nil, 70, 10, func(ctx context.Context, p *Poller, _ *memory, now *clockAt) {
+		p.Querier = byDir(func(dir string) (quota.Result, error) {
+			if dir != "dir-a" {
+				return result(10), nil
+			}
+			queries++
+			return quota.Result{}, errors.New("broken")
+		})
+		if err := p.Enable(ctx, ""); err != nil || p.ActiveDir() != "dir-a" {
+			t.Fatalf("Enable: %v, %s", err, p.ActiveDir())
+		}
+		// With 20 points left the account is queried every 2 minutes.
+		for _, step := range []struct {
+			after int64
+			want  int
+		}{{120, 1}, {120, 2}, {120, 2}, {120, 3}} {
+			now.at.Add(step.after)
+			_ = p.RunDue(ctx, 5*time.Minute)
+			if queries != step.want {
+				t.Fatalf("at %d: %d queries of the account in use, want %d", now.at.Load(), queries, step.want)
+			}
+		}
+	})
+}
+
+// TestAnAccountThatNoneCanFollowIsNotWatched checks that the account in use is
+// queried like the others while no account could take over from it.
+func TestAnAccountThatNoneCanFollowIsNotWatched(t *testing.T) {
+	queries := 0
+	signedIn(t, nil, 70, 95, func(ctx context.Context, p *Poller, _ *memory, now *clockAt) {
+		p.Querier = byDir(func(dir string) (quota.Result, error) {
+			queries++
+			return result(map[string]float64{"dir-a": 70, "dir-b": 95}[dir]), nil
+		})
+		if err := p.Enable(ctx, ""); err != nil || p.ActiveDir() != "dir-a" {
+			t.Fatalf("Enable: %v, %s", err, p.ActiveDir())
+		}
+		for _, step := range []struct {
+			after int64
+			want  int
+		}{{300, 0}, {1500, 2}} {
+			now.at.Add(step.after)
+			if err := p.RunDue(ctx, 30*time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			if queries != step.want {
+				t.Fatalf("at %d: %d queries, want %d", now.at.Load(), queries, step.want)
+			}
+		}
+	})
+}
+
+// TestTheAccountInUseIsDecidedOnFirst checks that the account in use is left
+// before a query of another account, which may hang, is begun.
+func TestTheAccountInUseIsDecidedOnFirst(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	signedIn(t, nil, 95, 1, func(ctx context.Context, p *Poller, m *memory, now *clockAt) {
+		if err := p.Store.Create(ctx, "c", "dir-c", account.Credential{Login: &quota.Login{Email: "c@x.test"}}, result(1), account.DefaultSettings(), now.Now()); err != nil {
+			t.Fatal(err)
+		}
+		m.stored[p.place("dir-c")] = signIn("c", 90_000, 4_000_000)
+		p.Querier = byDir(func(dir string) (quota.Result, error) {
+			switch dir {
+			case "dir-a":
+				close(entered)
+				<-release
+			case "dir-b":
+				return result(95), nil
+			}
+			return result(1), nil
+		})
+		if err := p.Enable(ctx, ""); err != nil || p.ActiveDir() != "dir-b" {
+			t.Fatalf("Enable: %v, %s", err, p.ActiveDir())
+		}
+		now.at.Add(300)
+		done := make(chan error)
+		go func() { done <- p.Round(ctx, 5*time.Minute) }()
+		<-entered
+		if active := p.ActiveDir(); active != "dir-c" {
+			t.Errorf("while another account is queried, the one in use is %s, want dir-c", active)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
 }

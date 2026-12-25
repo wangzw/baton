@@ -69,11 +69,11 @@ func (p *program) set(ctx context.Context, in config.Invocation) error {
 			return err
 		}
 		if a.Settings.Switching != account.SwitchingAuto && a.Settings.Switching != before.Settings.Switching && poller.ActiveDir() == a.Dir {
-			which := "another account"
+			when := "another account of group %q has room"
 			if a.Settings.Switching == account.SwitchingReserve {
-				which = "an auto account"
+				when = "an auto account of group %q can serve for 15 minutes"
 			}
-			p.note("note: Claude Code uses %s now; the daemon leaves it when %s of group %q has quota left", a.Name, which, a.Settings.Group)
+			p.note("note: Claude Code uses %s now; the daemon leaves it when "+when, a.Name, a.Settings.Group)
 		}
 		if params.Group != "" {
 			if err := p.noteShared(ctx, store, a); err != nil {

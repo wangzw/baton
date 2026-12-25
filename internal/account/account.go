@@ -107,6 +107,25 @@ type Account struct {
 // TableName names the table for GORM.
 func (Account) TableName() string { return "accounts" }
 
+// ReadingsKept is how long a reading stays stored.
+const ReadingsKept = 8 * 24 * time.Hour
+
+// Reading is the quota that one successful query found. Times are Unix seconds.
+type Reading struct {
+	ID        int64 `gorm:"primaryKey"`
+	AccountID int64
+	TakenAt   int64
+	// InUse says that the account was the one Claude Code sessions used.
+	InUse            bool
+	FiveHourUsed     *float64
+	FiveHourResetsAt *int64
+	SevenDayUsed     *float64
+	SevenDayResetsAt *int64
+}
+
+// TableName names the table for GORM.
+func (Reading) TableName() string { return "readings" }
+
 //go:embed migrations
 var migrationFiles embed.FS
 
@@ -213,15 +232,25 @@ func (s *Store) Create(ctx context.Context, name, dir string, c Credential, resu
 }
 
 // Replace gives an account another credential and directory, together with the
-// quota read with them. It moves to group.
+// quota read with them. It moves to group. The readings are dropped unless the
+// credential belongs to the same sign-in as before.
 func (s *Store) Replace(ctx context.Context, a Account, dir string, c Credential, result quota.Result, group string, now time.Time) error {
 	row := s.row(dir, c, result, now)
 	row.Settings.Group = group
-	update := s.session(ctx).Model(&Account{ID: a.ID}).Select("*").Omit("ID", "Name", "Switching", "FiveHourLimit", "SevenDayLimit").Updates(row)
-	if update.Error == nil && update.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return s.explain(ctx, update.Error, c, a.Name)
+	err := s.session(ctx).Transaction(func(tx *gorm.DB) error {
+		update := tx.Model(&Account{ID: a.ID}).Select("*").Omit("ID", "Name", "Switching", "FiveHourLimit", "SevenDayLimit").Updates(row)
+		if update.Error != nil {
+			return update.Error
+		}
+		if update.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		if row.TokenIndex == a.TokenIndex {
+			return nil
+		}
+		return tx.Where("account_id = ?", a.ID).Delete(&Reading{}).Error
+	})
+	return s.explain(ctx, err, c, a.Name)
 }
 
 // explain names what a refused write collided with.
@@ -235,10 +264,11 @@ func (s *Store) explain(ctx context.Context, err error, c Credential, name strin
 	return ErrNameTaken
 }
 
-// SaveResult records a successful query made with the credential queried carries.
-// It changes nothing when the account has since been removed or given another
-// credential or directory.
-func (s *Store) SaveResult(ctx context.Context, queried Account, result quota.Result, now time.Time) error {
+// SaveResult records a successful query made with the credential queried carries,
+// and adds a reading. inUse says whether Claude Code sessions were using the
+// account. It changes nothing when the account has since been removed or given
+// another credential or directory.
+func (s *Store) SaveResult(ctx context.Context, queried Account, result quota.Result, inUse bool, now time.Time) error {
 	fiveUsed, fiveReset := columns(result.FiveHour)
 	sevenUsed, sevenReset := columns(result.SevenDay)
 	changes := map[string]any{
@@ -247,7 +277,27 @@ func (s *Store) SaveResult(ctx context.Context, queried Account, result quota.Re
 		"five_hour_used": fiveUsed, "five_hour_resets_at": fiveReset,
 		"seven_day_used": sevenUsed, "seven_day_resets_at": sevenReset,
 	}
-	return s.update(ctx, queried, changes)
+	return s.session(ctx).Transaction(func(tx *gorm.DB) error {
+		update := current(tx, queried).Updates(changes)
+		if update.Error != nil || update.RowsAffected == 0 {
+			return update.Error
+		}
+		if err := tx.Where("taken_at < ?", now.Add(-ReadingsKept).Unix()).Delete(&Reading{}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&Reading{
+			AccountID: queried.ID, TakenAt: now.Unix(), InUse: inUse,
+			FiveHourUsed: fiveUsed, FiveHourResetsAt: fiveReset, SevenDayUsed: sevenUsed, SevenDayResetsAt: sevenReset,
+		}).Error
+	})
+}
+
+// Readings returns the readings taken since the given time, those of one account
+// together and in the order they were taken.
+func (s *Store) Readings(ctx context.Context, since time.Time) ([]Reading, error) {
+	var readings []Reading
+	err := s.session(ctx).Where("taken_at >= ?", since.Unix()).Order("account_id, taken_at, id").Find(&readings).Error
+	return readings, err
 }
 
 // SaveFailure records a failed query and keeps the last quota.
@@ -259,9 +309,13 @@ func (s *Store) SaveFailure(ctx context.Context, queried Account, status Status,
 }
 
 func (s *Store) update(ctx context.Context, queried Account, changes map[string]any) error {
-	return s.session(ctx).Model(&Account{}).
-		Where("id = ? AND token_index = ? AND dir = ?", queried.ID, queried.TokenIndex, queried.Dir).
-		Updates(changes).Error
+	return current(s.session(ctx), queried).Updates(changes).Error
+}
+
+// current selects the account as long as it still has the credential and the
+// directory that queried carries.
+func current(tx *gorm.DB, queried Account) *gorm.DB {
+	return tx.Model(&Account{}).Where("id = ? AND token_index = ? AND dir = ?", queried.ID, queried.TokenIndex, queried.Dir)
 }
 
 // Configure changes the settings of an account.
@@ -276,9 +330,14 @@ func (s *Store) Configure(ctx context.Context, id int64, settings Settings) erro
 	return update.Error
 }
 
-// Delete removes an account.
+// Delete removes an account and its readings.
 func (s *Store) Delete(ctx context.Context, id int64) error {
-	return s.session(ctx).Delete(&Account{}, id).Error
+	return s.session(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("account_id = ?", id).Delete(&Reading{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&Account{}, id).Error
+	})
 }
 
 func columns(window *quota.Window) (used *float64, resetsAt *int64) {

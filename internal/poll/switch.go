@@ -21,12 +21,6 @@ import (
 )
 
 const (
-	// An account below its limits is left for one that has used this many
-	// percentage points less, for the 5 hours as fiveHourLoad counts them. Every
-	// change costs the running conversations their prompt cache, so smaller
-	// differences are accepted.
-	fiveHourGap = 30
-	sevenDayGap = 20
 	// Claude Code renews an access token during its last five minutes, and a
 	// session notices a changed sign-in after up to half a minute.
 	renewalMargin = 7 * time.Minute
@@ -88,6 +82,8 @@ type state struct {
 	Login int64 `json:"login"`
 	// Pinned is set when a person chose the account by name.
 	Pinned bool `json:"pinned"`
+	// Since is when the account was put in use, in Unix seconds.
+	Since int64 `json:"since,omitempty"`
 	// Changing is set while the default sign-in is replaced by the one of Next.
 	Changing  bool   `json:"changing"`
 	Next      string `json:"next"`
@@ -259,7 +255,7 @@ func (p *Poller) change(ctx context.Context, s *state, to account.Account) (*sta
 // arrive records a change whose default sign-in is written and removes the copy
 // it was made from.
 func (p *Poller) arrive(ctx context.Context, s *state) (*state, error) {
-	arrived := &state{Active: s.Next, Group: s.NextGroup, Login: s.NextLogin}
+	arrived := &state{Active: s.Next, Group: s.NextGroup, Login: s.NextLogin, Since: p.Clock.Now().Unix()}
 	if arrived.Active == "" {
 		return nil, errors.Join(os.Remove(p.stateFile()), p.SignIns.Write(ctx, p.place(""), nil))
 	}
@@ -269,123 +265,14 @@ func (p *Poller) arrive(ctx context.Context, s *state) (*state, error) {
 	return arrived, p.SignIns.Write(ctx, p.place(arrived.Active), nil)
 }
 
-// used is a window's percentage at now, which is 0 after its reset.
-func used(percentage *float64, resetsAt *int64, now time.Time) float64 {
-	if percentage == nil || resetsAt == nil || now.Unix() >= *resetsAt {
-		return 0
+// measure reads from the stored readings how the accounts of group were used.
+func (p *Poller) measure(ctx context.Context, accounts []account.Account, group string) (use, error) {
+	now := p.Clock.Now()
+	readings, err := p.Store.Readings(ctx, now.Add(-sevenDays))
+	if err != nil {
+		return use{}, err
 	}
-	return *percentage
-}
-
-func fiveHour(a account.Account, now time.Time) float64 {
-	return used(a.FiveHourUsed, a.FiveHourResetsAt, now)
-}
-
-// fiveHourLoad is the use of the 5 hours scaled by the part of them that is
-// left. What was used matters less the sooner it is given back.
-func fiveHourLoad(a account.Account, now time.Time) float64 {
-	percentage := fiveHour(a, now)
-	if percentage == 0 {
-		return 0
-	}
-	left := time.Unix(*a.FiveHourResetsAt, 0).Sub(now)
-	return percentage * min(left.Hours()/5, 1)
-}
-
-func sevenDay(a account.Account, now time.Time) float64 {
-	return used(a.SevenDayUsed, a.SevenDayResetsAt, now)
-}
-
-func exhausted(a account.Account, now time.Time) bool {
-	return fiveHour(a, now) >= a.Settings.FiveHourLimit || sevenDay(a, now) >= a.Settings.SevenDayLimit
-}
-
-// expired reports whether the account must sign in again.
-func expired(a account.Account, now time.Time) bool {
-	return a.Status == account.StatusLoginRequired || a.LoginExpiresAt != nil && now.Unix() >= *a.LoginExpiresAt
-}
-
-// candidates are the accounts of group that baton may put in use. Those in
-// reserve count only while no other one has quota left.
-func candidates(accounts []account.Account, group string, now time.Time) []account.Account {
-	usable := map[account.Switching][]account.Account{}
-	for _, a := range accounts {
-		if a.Auth == account.AuthOAuth && a.Settings.Group == group && a.Status == account.StatusOK && !expired(a, now) && !exhausted(a, now) {
-			usable[a.Settings.Switching] = append(usable[a.Settings.Switching], a)
-		}
-	}
-	if chosen := usable[account.SwitchingAuto]; len(chosen) > 0 {
-		return chosen
-	}
-	return usable[account.SwitchingReserve]
-}
-
-func lowestLoad(accounts []account.Account, now time.Time) float64 {
-	lowest := 100.0
-	for _, a := range accounts {
-		lowest = min(lowest, fiveHourLoad(a, now))
-	}
-	return lowest
-}
-
-// best picks among the candidates whose fiveHourLoad is about as low as the
-// lowest one, since that window runs out first. Of those it is the account with
-// the most quota left per hour until its 7 days reset, so that quota about to
-// lapse is used first.
-func best(accounts []account.Account, group string, now time.Time) (account.Account, bool) {
-	usable := candidates(accounts, group, now)
-	lowest := lowestLoad(usable, now)
-	var chosen account.Account
-	highest := -1.0
-	for _, a := range usable {
-		if fiveHourLoad(a, now)-lowest >= fiveHourGap {
-			continue
-		}
-		hours := 7 * 24.0
-		if a.SevenDayResetsAt != nil && *a.SevenDayResetsAt > now.Unix() {
-			hours = max(time.Unix(*a.SevenDayResetsAt, 0).Sub(now).Hours(), 1)
-		}
-		if score := (100 - sevenDay(a, now)) / hours; score > highest {
-			chosen, highest = a, score
-		}
-	}
-	return chosen, highest >= 0
-}
-
-// decide returns the account of group to change to and why. An empty reason
-// means that the active one stays.
-func decide(accounts []account.Account, active, group string, pinned bool, now time.Time) (account.Account, string) {
-	target, ok := best(accounts, group, now)
-	if !ok || target.Dir == active {
-		return account.Account{}, ""
-	}
-	lowest := lowestLoad(candidates(accounts, group, now), now)
-	for _, a := range accounts {
-		if a.Dir != active {
-			continue
-		}
-		switch {
-		case expired(a, now):
-			return target, "sign-in expired"
-		case exhausted(a, now):
-			return target, "quota nearly used up"
-		case pinned:
-		case a.Settings.Switching == account.SwitchingOff:
-			return target, "taken out of switching"
-		case a.Settings.Switching != target.Settings.Switching:
-			// An automatic account whose query failed is not left for a reserve.
-			if target.Settings.Switching == account.SwitchingAuto {
-				return target, "reserve no longer needed"
-			}
-		case fiveHourLoad(a, now)-lowest >= fiveHourGap:
-			return target, "balance of the 5 hours"
-		// A target with a higher load would soon be left again.
-		case sevenDay(a, now)-sevenDay(target, now) >= sevenDayGap && fiveHourLoad(target, now) <= fiveHourLoad(a, now):
-			return target, "balance of the 7 days"
-		}
-		return account.Account{}, ""
-	}
-	return target, "no active account"
+	return measure(byAccount(readings), len(members(accounts, group, now)), now), nil
 }
 
 // Rotate changes the account in use when the stored quota asks for it.
@@ -394,7 +281,15 @@ func (p *Poller) Rotate(ctx context.Context) error {
 		if s == nil {
 			return "", false, nil
 		}
-		target, reason := decide(accounts, s.Active, s.group(accounts), s.Pinned, p.Clock.Now())
+		group := s.group(accounts)
+		u, err := p.measure(ctx, accounts, group)
+		if err != nil {
+			return "", false, err
+		}
+		target, reason := decide(situation{
+			accounts: accounts, active: s.Active, group: group, pinned: s.Pinned,
+			since: time.Unix(s.Since, 0), use: u, now: p.Clock.Now(),
+		})
 		if reason == "" {
 			return s.Active, s.Pinned, nil
 		}
@@ -412,7 +307,11 @@ func (p *Poller) Switch(ctx context.Context, a *account.Account) error {
 		}
 		if a == nil {
 			group := s.group(accounts)
-			target, ok := best(accounts, group, p.Clock.Now())
+			u, err := p.measure(ctx, accounts, group)
+			if err != nil {
+				return "", false, err
+			}
+			target, ok := best(accounts, group, u, p.Clock.Now())
 			if !ok {
 				return "", false, noAccount(group)
 			}
@@ -527,7 +426,11 @@ func (p *Poller) enable(ctx context.Context, named *string) error {
 	if groupErr != nil {
 		return groupErr
 	}
-	target, ok := best(accounts, group, p.Clock.Now())
+	u, measureErr := p.measure(ctx, accounts, group)
+	if measureErr != nil {
+		return measureErr
+	}
+	target, ok := best(accounts, group, u, p.Clock.Now())
 	if !ok {
 		return noAccount(group)
 	}
@@ -570,10 +473,14 @@ func (p *Poller) move(ctx context.Context, from account.Account, to string) erro
 		return err
 	}
 	if to == "" {
+		u, err := p.measure(ctx, accounts, from.Settings.Group)
+		if err != nil {
+			return err
+		}
 		for {
 			accounts = slices.DeleteFunc(accounts, func(a account.Account) bool { return a.Dir == from.Dir })
 			// Without another account of the group the original sign-in returns.
-			target, _ := best(accounts, from.Settings.Group, p.Clock.Now())
+			target, _ := best(accounts, from.Settings.Group, u, p.Clock.Now())
 			if _, err = p.change(ctx, s, target); !errors.Is(err, errUnusable) {
 				return err
 			}

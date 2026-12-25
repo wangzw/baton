@@ -1,0 +1,438 @@
+package poll
+
+import (
+	"cmp"
+	"math"
+	"slices"
+	"time"
+
+	"github.com/wangzw/baton/internal/account"
+)
+
+const (
+	fiveHours = 5 * time.Hour
+	sevenDays = 7 * 24 * time.Hour
+	forever   = time.Duration(math.MaxInt64)
+
+	// leaveWithin is how long before a limit the account in use is left.
+	leaveWithin = 6 * time.Minute
+	// The account that follows lasts lastsEnough, or else lastsLonger times as
+	// long as the one that is left.
+	lastsEnough = 15 * time.Minute
+	lastsLonger = 1.5
+	// workingRate is how many points of the 5 hours a minute an account that
+	// follows must be able to give, also while the sessions use less.
+	workingRate = 1.0
+	// An account with less room below its limits is not worth a change, unless
+	// the one in use cannot go on.
+	leastFiveHour, leastSevenDay = 5.0, 2.0
+	// A merit that is higher by 1 is worth a change for balance. Every change
+	// costs the running conversations their prompt cache, so smaller differences
+	// are accepted.
+	sevenDayStep, fiveHourStep = 20.0, 40.0
+	restBetween                = 15 * time.Minute
+
+	// The rate of the sessions is the fastest one between two readings that are
+	// at most longestGap apart, which allows for one failed query, and at most
+	// rateWindow old. Their steady rate is the mean over steadyWindow.
+	rateWindow   = 20 * time.Minute
+	longestGap   = 15 * time.Minute
+	steadyWindow = time.Hour
+	// freshFor is how long the last reading of an account is relied on after a
+	// later query of it failed.
+	freshFor = 15 * time.Minute
+	// The account in use is queried at least every slowestPace, so that the rate
+	// of the sessions is known, and at most every fastestPace.
+	fastestPace = time.Minute
+	slowestPace = 5 * time.Minute
+	// burstRate is how many points of the 5 hours a minute many sessions at once
+	// may begin to use at any time.
+	burstRate = 2.5
+	// mostSevenDay is how many points of the 7 days a minute sessions can use at
+	// most, so that room which cannot be used before the reset does not count.
+	mostSevenDay = 0.25
+	// usualRatio is how many points of the 7 days a point of the 5 hours costs,
+	// assumed until the readings cover ratioAfter points of the 5 hours.
+	usualRatio, ratioAfter = 0.3, 40.0
+	// sameWindow is how far two readings of one window may put its reset apart.
+	sameWindow = time.Minute
+)
+
+// use is what the readings say about how the sessions used the accounts lately,
+// in percentage points a minute.
+type use struct {
+	// fiveHour and sevenDay are the rate of the sessions on the account in use.
+	fiveHour, sevenDay float64
+	// steady is their mean rate of the last hour on the 5 hours.
+	steady float64
+	// ratio is how many points of the 7 days a point of the 5 hours costs.
+	ratio float64
+	// fair is what one account gets of the 7 days when the use of the last week
+	// is shared evenly.
+	fair float64
+}
+
+// atLeast is the use with a rate of the sessions that is not below rate.
+func (u use) atLeast(rate float64) use {
+	u.fiveHour = max(u.fiveHour, rate)
+	u.sevenDay = max(u.sevenDay, rate*u.ratio)
+	return u
+}
+
+// byAccount splits readings in the order Store.Readings returns them into those
+// of each account.
+func byAccount(readings []account.Reading) [][]account.Reading {
+	var split [][]account.Reading
+	for from := 0; from < len(readings); {
+		to := from
+		for to < len(readings) && readings[to].AccountID == readings[from].AccountID {
+			to++
+		}
+		split = append(split, readings[from:to])
+		from = to
+	}
+	return split
+}
+
+// measure reads the use from the readings of each account, which are in the
+// order they were taken. The use of the last week is that of the sessions on
+// whatever account they had, since they were first watched, and members is the
+// number of accounts that share it.
+func measure(readings [][]account.Reading, members int, now time.Time) use {
+	var u use
+	var fiveHour, sevenDay, shared, lately float64
+	first := now
+	for _, taken := range readings {
+		for i, q := range taken {
+			at := time.Unix(q.TakenAt, 0)
+			if at.After(now) {
+				// The clock was set back.
+				break
+			}
+			if q.InUse && at.Before(first) {
+				first = at
+			}
+			if i == 0 {
+				continue
+			}
+			p := taken[i-1]
+			five := grown(p.FiveHourUsed, p.FiveHourResetsAt, q.FiveHourUsed, q.FiveHourResetsAt)
+			seven := grown(p.SevenDayUsed, p.SevenDayResetsAt, q.SevenDayUsed, q.SevenDayResetsAt)
+			if (p.InUse || q.InUse) && now.Sub(at) <= sevenDays {
+				shared += seven
+			}
+			gap := time.Duration(q.TakenAt-p.TakenAt) * time.Second
+			if !q.InUse || gap <= 0 || gap > longestGap {
+				continue
+			}
+			fiveHour, sevenDay = fiveHour+five, sevenDay+seven
+			if now.Sub(at) <= rateWindow {
+				// Readings are whole points, so two that are closer say little.
+				u.fiveHour = max(u.fiveHour, five/max(gap, fastestPace).Minutes())
+			}
+			if now.Sub(at) <= steadyWindow {
+				lately += five
+			}
+		}
+	}
+	u.ratio = usualRatio
+	if fiveHour >= ratioAfter {
+		u.ratio = sevenDay / fiveHour
+	}
+	u.sevenDay = u.fiveHour * u.ratio
+	u.steady = lately / steadyWindow.Minutes()
+	if members > 0 {
+		span := min(max(now.Sub(first), 24*time.Hour), sevenDays)
+		u.fair = shared / span.Minutes() / float64(members)
+	}
+	return u
+}
+
+// grown is how much of a window was used between two readings of it, and 0
+// when it reset in between.
+func grown(before *float64, beforeReset *int64, after *float64, afterReset *int64) float64 {
+	if before == nil || beforeReset == nil || after == nil || afterReset == nil {
+		return 0
+	}
+	if distance(*beforeReset, *afterReset) > int64(sameWindow.Seconds()) {
+		return 0
+	}
+	return max(*after-*before, 0)
+}
+
+// window is one quota window of an account: the percentage points it may still
+// use below its limit, and the time until the reset.
+type window struct {
+	room float64
+	left time.Duration
+}
+
+func windowOf(percentage *float64, resetsAt *int64, limit float64, length time.Duration, now time.Time) window {
+	if percentage == nil || resetsAt == nil || now.Unix() >= *resetsAt {
+		return window{room: max(limit, 0), left: length}
+	}
+	return window{room: max(limit-*percentage, 0), left: time.Unix(*resetsAt, 0).Sub(now)}
+}
+
+func fiveHourOf(a account.Account, now time.Time) window {
+	return windowOf(a.FiveHourUsed, a.FiveHourResetsAt, a.Settings.FiveHourLimit, fiveHours, now)
+}
+
+func sevenDayOf(a account.Account, now time.Time) window {
+	return windowOf(a.SevenDayUsed, a.SevenDayResetsAt, a.Settings.SevenDayLimit, sevenDays, now)
+}
+
+func exhausted(a account.Account, now time.Time) bool {
+	return fiveHourOf(a, now).room <= 0 || sevenDayOf(a, now).room <= 0
+}
+
+// expired reports whether the account must sign in again.
+func expired(a account.Account, now time.Time) bool {
+	return a.Status == account.StatusLoginRequired || a.LoginExpiresAt != nil && now.Unix() >= *a.LoginExpiresAt
+}
+
+// ready reports whether what is stored about the account can be relied on: its
+// last query worked, or one did at most freshFor ago.
+func ready(a account.Account, now time.Time) bool {
+	return a.Status == account.StatusOK ||
+		a.Status == account.StatusError && now.Sub(time.Unix(a.FetchedAt, 0)) <= freshFor
+}
+
+// pace is the time between two queries of the account in use: a quarter of the
+// time until it reaches a limit, between fastestPace and slowestPace. The rate
+// counts as at least burstRate and a reset is not waited for, so that a burst
+// that begins between two queries is seen before it has used the account up.
+// An account that is used up already is not watched closely.
+func pace(a account.Account, u use, now time.Time) time.Duration {
+	if exhausted(a, now) {
+		return slowestPace
+	}
+	u = u.atLeast(burstRate)
+	minutes := fiveHourOf(a, now).room / u.fiveHour
+	if u.sevenDay > 0 {
+		minutes = min(minutes, sevenDayOf(a, now).room/u.sevenDay)
+	}
+	return time.Duration(min(max(minutes/4, fastestPace.Minutes()), slowestPace.Minutes()) * float64(time.Minute))
+}
+
+// lasts is how long the account can serve the sessions at their rate before it
+// reaches a limit, and forever when both windows reset first.
+func lasts(a account.Account, u use, now time.Time) time.Duration {
+	left := forever
+	for _, w := range []struct {
+		window
+		rate float64
+	}{{fiveHourOf(a, now), u.fiveHour}, {sevenDayOf(a, now), u.sevenDay}} {
+		if w.rate > 0 && w.room < w.rate*w.left.Minutes() {
+			left = min(left, time.Duration(w.room/w.rate*float64(time.Minute)))
+		}
+	}
+	return left
+}
+
+// expected is the quota of the 7 days that the account is expected to have left
+// at its reset when it gets its fair share of the use until then. With little
+// use that is mostly the room, so the accounts are used evenly. With much use
+// the time to the reset decides, so the quota that lapses first is used first.
+// Of an account that is not in use, room that cannot be used before its reset
+// does not count.
+func expected(a account.Account, u use, inUse bool, now time.Time) float64 {
+	seven := sevenDayOf(a, now)
+	room := seven.room
+	if !inUse {
+		room = min(room, mostSevenDay*seven.left.Minutes())
+	}
+	return room - u.fair*seven.left.Minutes()
+}
+
+// lacking is the quota of the 5 hours that the account would lack before its
+// reset if it served the sessions alone at their steady rate. It is 0 for every
+// account that can go on, so an account is relieved only when it would run dry.
+func lacking(a account.Account, u use, now time.Time) float64 {
+	five := fiveHourOf(a, now)
+	return max(u.steady*five.left.Minutes()-five.room, 0)
+}
+
+// merit orders the accounts that may follow: the higher, the better to use now.
+// Both parts are in units of what is worth a change for balance.
+func merit(a account.Account, u use, now time.Time) float64 {
+	return expected(a, u, false, now)/sevenDayStep - lacking(a, u, now)/fiveHourStep
+}
+
+func eligible(a account.Account, group string, now time.Time) bool {
+	return a.Auth == account.AuthOAuth && a.Settings.Group == group && !expired(a, now)
+}
+
+// automatic returns the accounts of pool that take part by themselves, or
+// those in reserve when there is none.
+func automatic(pool []account.Account) []account.Account {
+	kinds := map[account.Switching][]account.Account{}
+	for _, a := range pool {
+		kinds[a.Settings.Switching] = append(kinds[a.Settings.Switching], a)
+	}
+	if chosen := kinds[account.SwitchingAuto]; len(chosen) > 0 {
+		return chosen
+	}
+	return kinds[account.SwitchingReserve]
+}
+
+// members are the accounts of group that share its use.
+func members(accounts []account.Account, group string, now time.Time) []account.Account {
+	var pool []account.Account
+	for _, a := range accounts {
+		if eligible(a, group, now) {
+			pool = append(pool, a)
+		}
+	}
+	return automatic(pool)
+}
+
+// candidates are the accounts of group that baton may put in use: those with
+// room that is worth a change, or with anyRoom those with room at all. Those in
+// reserve count only while no other one does.
+func candidates(accounts []account.Account, group string, anyRoom bool, now time.Time) []account.Account {
+	var pool []account.Account
+	for _, a := range accounts {
+		five, seven := fiveHourOf(a, now), sevenDayOf(a, now)
+		worth := five.room >= leastFiveHour && seven.room >= leastSevenDay
+		if eligible(a, group, now) && ready(a, now) && (worth || anyRoom && five.room > 0 && seven.room > 0) {
+			pool = append(pool, a)
+		}
+	}
+	return automatic(pool)
+}
+
+// without returns the accounts other than the one with that Dir.
+func without(accounts []account.Account, dir string) []account.Account {
+	return slices.DeleteFunc(slices.Clone(accounts), func(a account.Account) bool { return a.Dir == dir })
+}
+
+// lasting returns the accounts of pool that last at least that long.
+func lasting(pool []account.Account, atLeast time.Duration, u use, now time.Time) []account.Account {
+	var kept []account.Account
+	for _, a := range pool {
+		if lasts(a, u, now) >= atLeast {
+			kept = append(kept, a)
+		}
+	}
+	return kept
+}
+
+// top returns the account of pool with the highest merit, the first of equals.
+func top(pool []account.Account, u use, now time.Time) account.Account {
+	return slices.MaxFunc(pool, func(a, b account.Account) int {
+		return cmp.Compare(merit(a, u, now), merit(b, u, now))
+	})
+}
+
+// longest returns the account of pool that lasts longest, and of equals the
+// one with the highest merit.
+func longest(pool []account.Account, u use, now time.Time) account.Account {
+	return slices.MaxFunc(pool, func(a, b account.Account) int {
+		return cmp.Or(cmp.Compare(lasts(a, u, now), lasts(b, u, now)), cmp.Compare(merit(a, u, now), merit(b, u, now)))
+	})
+}
+
+// best is the account to put in use when none is: of the candidates that last
+// lastsEnough the one with the highest merit, or else the one that lasts
+// longest. Accounts with little room count only when there is no other.
+func best(accounts []account.Account, group string, u use, now time.Time) (account.Account, bool) {
+	pool := candidates(accounts, group, false, now)
+	if len(pool) == 0 {
+		pool = candidates(accounts, group, true, now)
+	}
+	if len(pool) == 0 {
+		return account.Account{}, false
+	}
+	working := u.atLeast(workingRate)
+	if enough := lasting(pool, lastsEnough, working, now); len(enough) > 0 {
+		return top(enough, u, now), true
+	}
+	return longest(pool, working, now), true
+}
+
+// situation is what a decision is made from.
+type situation struct {
+	accounts []account.Account
+	// active is the Dir of the account in use, and group its group.
+	active, group string
+	pinned        bool
+	// since is when the account in use was put in use.
+	since time.Time
+	use   use
+	now   time.Time
+}
+
+// decide returns the account to change to and why. An empty reason means that
+// the account in use stays.
+func decide(s situation) (account.Account, string) {
+	i := slices.IndexFunc(s.accounts, func(a account.Account) bool { return a.Dir == s.active })
+	if i < 0 {
+		if target, ok := best(s.accounts, s.group, s.use, s.now); ok {
+			return target, "no active account"
+		}
+		return account.Account{}, ""
+	}
+	a, others := s.accounts[i], without(s.accounts, s.active)
+	pool := candidates(others, s.group, false, s.now)
+	working := s.use.atLeast(workingRate)
+	enough := lasting(pool, lastsEnough, working, s.now)
+
+	mine, reason := lasts(a, s.use, s.now), ""
+	switch {
+	case expired(a, s.now):
+		mine, reason = 0, "sign-in expired"
+	case exhausted(a, s.now):
+		mine, reason = 0, "quota nearly used up"
+	case mine <= leaveWithin:
+		reason = "quota would run out within minutes"
+	}
+	if reason != "" {
+		if len(enough) > 0 {
+			return top(enough, s.use, s.now), reason
+		}
+		if mine == 0 && len(pool) == 0 {
+			pool = candidates(others, s.group, true, s.now)
+		}
+		longer := lasting(pool, time.Duration(lastsLonger*float64(mine)), s.use, s.now)
+		if len(longer) == 0 {
+			return account.Account{}, ""
+		}
+		return longest(longer, working, s.now), reason
+	}
+	if s.pinned || len(pool) == 0 {
+		return account.Account{}, ""
+	}
+	if a.Settings.Switching == account.SwitchingOff {
+		if len(enough) > 0 {
+			return top(enough, s.use, s.now), "taken out of switching"
+		}
+		return longest(pool, working, s.now), "taken out of switching"
+	}
+	if len(enough) == 0 {
+		return account.Account{}, ""
+	}
+	target := top(enough, s.use, s.now)
+	// A clock that was set back must not keep the accounts from being balanced.
+	rested := s.now.Sub(s.since)
+	switch {
+	case a.Settings.Switching != target.Settings.Switching:
+		// An automatic account whose query failed is not left for a reserve.
+		if target.Settings.Switching == account.SwitchingAuto {
+			return target, "reserve no longer needed"
+		}
+	case rested >= 0 && rested < restBetween:
+	default:
+		// Quota that the account in use will not have left is no gain for the other.
+		gained := (max(expected(target, s.use, false, s.now), 0) - max(expected(a, s.use, true, s.now), 0)) / sevenDayStep
+		relieved := (lacking(a, s.use, s.now) - lacking(target, s.use, s.now)) / fiveHourStep
+		switch {
+		case gained+relieved < 1:
+		case gained >= relieved:
+			return target, "balance of the 7 days"
+		default:
+			return target, "balance of the 5 hours"
+		}
+	}
+	return account.Account{}, ""
+}

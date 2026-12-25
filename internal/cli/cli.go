@@ -125,7 +125,7 @@ func items(keys ...string) map[string]config.Item {
 		"home":       withEnv("home", "BATON_HOME", "DIR", "data directory, ~/.baton when not given"),
 		"claude":     withEnv("claude", "BATON_CLAUDE", "PATH", "name or path of the claude program"),
 		"timeout":    withEnv("timeout", "BATON_TIMEOUT", "DURATION", "longest time one query may take"),
-		"interval":   withEnv("interval", "BATON_INTERVAL", "DURATION", "time between two queries of an account, at least 5m"),
+		"interval":   withEnv("interval", "BATON_INTERVAL", "DURATION", "time between two queries of an account, at least 5m; the account in use is queried every 1 to 5 minutes"),
 		"log-file":   flagOnly("log-file", "PATH", "write the log to this file, which is rotated, instead of standard error"),
 		"group":      flagOnly("group", "NAME", "group of accounts that baton switches between; it never leaves one by itself"),
 		"switching":  flagOnly("switching", "MODE", "auto takes part in switching, reserve only when no auto account has quota left, off never"),
