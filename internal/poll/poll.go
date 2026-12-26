@@ -33,12 +33,18 @@ const (
 	longestBackoff = 30 * time.Minute
 	stopTimeout    = 15 * time.Second
 	saveTimeout    = 10 * time.Second
+	clockSlack     = 30 * time.Second
 )
 
 // Querier reads the quota of the account a token belongs to.
 type Querier interface {
 	Query(ctx context.Context, dir, token string, shared bool) (quota.Result, error)
 }
+
+// limited is a Querier that says how long one query takes at most.
+type limited interface{ Longest() time.Duration }
+
+var _ limited = quota.Runner{}
 
 // Poller refreshes accounts. At most one query per account runs at a time,
 // across every process that shares Dir.
@@ -101,6 +107,7 @@ func (p *Poller) Refresh(ctx context.Context, a account.Account) error {
 
 // query needs the account's lock.
 func (p *Poller) query(ctx context.Context, a account.Account) error {
+	began := p.Clock.Now()
 	result, queryErr := p.ask(ctx, a)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -111,6 +118,14 @@ func (p *Poller) query(ctx context.Context, a account.Account) error {
 		queryErr = p.explain(saveCtx, a, queryErr)
 	}
 	now := p.Clock.Now()
+	// The time of day goes on while the computer sleeps. A query that took
+	// longer by it than it can, even after waiting for another one, was asleep,
+	// and it is not known whether it read the quota before or after.
+	if q, ok := p.Querier.(limited); ok && queryErr == nil {
+		if took := now.Round(0).Sub(began.Round(0)); took > 2*q.Longest()+clockSlack {
+			queryErr = fmt.Errorf("the clock went on by %s during the query, as it does while the computer sleeps", took.Round(time.Second))
+		}
+	}
 	if queryErr == nil {
 		return p.Store.SaveResult(saveCtx, a, result, p.ActiveDir() == a.Dir, now)
 	}

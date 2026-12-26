@@ -100,6 +100,14 @@ case "$*" in *sk-ant*) exit 1;; esac
 	}
 }
 
+// TestLongest checks that a query is given its timeout and the time to end the
+// processes it started.
+func TestLongest(t *testing.T) {
+	if got := (Runner{Timeout: time.Minute}).Longest(); got != time.Minute+killWait {
+		t.Errorf("Longest = %s", got)
+	}
+}
+
 func TestQueryTimeoutEndsStartedProcesses(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "survived")
 	r := fake(t, `(sleep 2; touch "`+marker+`") & wait`)

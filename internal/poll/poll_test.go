@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -65,6 +66,48 @@ func get(t *testing.T, ctx context.Context, p *Poller, name string) account.Acco
 		t.Fatal(err)
 	}
 	return a
+}
+
+// bounded is a querier that says how long one of its queries takes at most.
+type bounded struct {
+	querier
+	longest time.Duration
+}
+
+func (b bounded) Longest() time.Duration { return b.longest }
+
+// TestAQueryAcrossAJumpOfTheClockFails checks that a query during which the
+// clock went on by more than a query can take, as it does while the computer
+// sleeps, counts as failed and leaves the quota and the readings as they were,
+// and that a slow query within that time counts.
+func TestAQueryAcrossAJumpOfTheClockFails(t *testing.T) {
+	with(t, nil, []string{"a"}, func(ctx context.Context, p *Poller, now *clockAt) {
+		jump := int64(8 * 3600)
+		p.Querier = bounded{func(context.Context, string) (quota.Result, error) {
+			now.at.Add(jump)
+			return result(50), nil
+		}, time.Minute}
+		readings := func() int {
+			all, err := p.Store.Readings(ctx, time.Unix(0, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(all)
+		}
+		if err := p.Refresh(ctx, get(t, ctx, p, "a")); err == nil || !strings.Contains(err.Error(), "the clock") {
+			t.Errorf("a query across a jump of the clock: %v", err)
+		}
+		if a := get(t, ctx, p, "a"); a.Status != account.StatusError || *a.FiveHourUsed != 1 || readings() != 0 {
+			t.Errorf("after a query across a jump of the clock: status %s, %v%% used, %d readings", a.Status, *a.FiveHourUsed, readings())
+		}
+		jump = 120
+		if err := p.Refresh(ctx, get(t, ctx, p, "a")); err != nil {
+			t.Errorf("a query of two minutes: %v", err)
+		}
+		if a := get(t, ctx, p, "a"); a.Status != account.StatusOK || *a.FiveHourUsed != 50 || readings() != 1 {
+			t.Errorf("after a query of two minutes: status %s, %v%% used, %d readings", a.Status, *a.FiveHourUsed, readings())
+		}
+	})
 }
 
 func TestRunDueFollowsTheInterval(t *testing.T) {

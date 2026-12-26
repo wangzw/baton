@@ -99,6 +99,9 @@ func environment(configDir, token string) []string {
 	return env
 }
 
+// Longest is how long one Query takes at most.
+func (r Runner) Longest() time.Duration { return r.Timeout + killWait }
+
 // Query runs Claude Code once, keeping its files under dir. An empty token
 // uses the sign-in kept there, or the default one of this user when shared.
 func (r Runner) Query(ctx context.Context, dir, token string, shared bool) (Result, error) {
