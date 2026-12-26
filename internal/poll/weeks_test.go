@@ -336,7 +336,7 @@ func TestWeeksOfUse(t *testing.T) {
 		atLeast float64
 	}{
 		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 25, 0},
-		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 4, 4, 0, 25, 0},
+		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 4, 4, 0, 32, 0},
 		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 2, 4, 400, 10, 90},
 		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6}, 8, 7, 6.4, 25, 0},
 	} {
@@ -455,7 +455,7 @@ func TestQuotaThatComesBack(t *testing.T) {
 		stalled, unused float64
 	}{
 		"five accounts with quota to spare": {5, 0.6, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15, part: 4}, []uint64{1, 24}, 4, 4, 0, 0},
-		"more use than three accounts have": {3, 1.8, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15}, []uint64{1, 2}, 6, 7, 80, 0.5},
+		"more use than three accounts have": {3, 1.8, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15}, []uint64{1, 2}, 6, 7, 80, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

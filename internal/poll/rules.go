@@ -148,14 +148,15 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 	return u
 }
 
-// grown is how much of a window was used between two readings of it, and 0
-// when it reset in between.
+// grown is how much of a window was used between two readings of it. When it
+// began anew in between, that is all that the later reading shows: the last
+// use of the window before is not known.
 func grown(before *float64, beforeReset *int64, after *float64, afterReset *int64) float64 {
 	if before == nil || beforeReset == nil || after == nil || afterReset == nil {
 		return 0
 	}
 	if distance(*beforeReset, *afterReset) > int64(sameWindow.Seconds()) {
-		return 0
+		return *after
 	}
 	return max(*after-*before, 0)
 }

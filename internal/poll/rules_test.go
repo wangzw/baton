@@ -240,10 +240,11 @@ func TestMeasure(t *testing.T) {
 		t.Errorf("after 43 points of the 5 hours the 7 days are used at %v", got.sevenDay)
 	}
 
-	// A reset between two readings is no use, and a week is the longest span.
+	// Use from more than a week ago does not count, and a week is the longest
+	// span.
 	old := []account.Reading{reading(1, 9*1440, true, 0, 90), reading(1, 8*1440, true, 0, 95), reading(1, 1440, true, 0, 7), reading(1, 1430, true, 0, 9)}
 	old[0].SevenDayResetsAt, old[1].SevenDayResetsAt = new(sevenReset-604800), new(sevenReset-604800)
-	if got := measure(byAccount(old), members, start); !close(got.fair, 2.0/10080/2) {
+	if got := measure(byAccount(old), members, start); !close(got.fair, 9.0/10080/2) {
 		t.Errorf("fair = %v", got.fair)
 	}
 
@@ -260,15 +261,19 @@ func TestMeasure(t *testing.T) {
 		t.Errorf("rate from readings 14 minutes apart = %v", got.fiveHour)
 	}
 
-	// Quota that the service gives back is no use, whether the value falls within
-	// its window or the window begins anew, also with more used of it than before.
-	back := []account.Reading{
-		reading(1, 20, true, 10, 5), reading(1, 15, true, 14, 6), reading(1, 10, true, 6, 2), reading(1, 5, true, 8, 3),
-		reading(1, 0, true, 9, 4),
-	}
-	back[4].FiveHourResetsAt, back[4].SevenDayResetsAt = new(fiveReset+18000), new(sevenReset+604800)
+	// Quota that the service gives back within a window is no use.
+	back := []account.Reading{reading(1, 15, true, 10, 5), reading(1, 10, true, 14, 6), reading(1, 5, true, 6, 2), reading(1, 0, true, 8, 3)}
 	if got := measure(byAccount(back), members, start); !close(got.fiveHour, 0.8) || !close(got.steady, 6.0/60) || !close(got.fair, 2.0/1440/2) {
 		t.Errorf("use while quota was given back = %+v", got)
+	}
+
+	// All that a window shows after it began anew was used since the reading
+	// before, whether that is less than the window before showed or more.
+	anew := []account.Reading{reading(1, 10, true, 80, 60), reading(1, 5, true, 3, 1), reading(1, 0, true, 9, 4)}
+	anew[1].FiveHourResetsAt, anew[1].SevenDayResetsAt = new(fiveReset+18000), new(sevenReset+604800)
+	anew[2].FiveHourResetsAt, anew[2].SevenDayResetsAt = new(fiveReset+36000), new(sevenReset+1209600)
+	if got := measure(byAccount(anew), members, start); !close(got.fiveHour, 1.8) || !close(got.steady, 12.0/60) || !close(got.fair, 5.0/1440/2) {
+		t.Errorf("use while the windows began anew = %+v", got)
 	}
 
 	// Two readings a few seconds apart do not make a rate of many points a
