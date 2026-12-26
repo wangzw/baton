@@ -219,6 +219,6 @@ func (p *program) change(ctx context.Context, path, claude string, action func(c
 		if err := action(ctx, newPoller(h, store, querier)); err != nil {
 			return err
 		}
-		return p.printAll(ctx, h, store)
+		return p.printAll(ctx, h, store, false)
 	})
 }

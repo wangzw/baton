@@ -370,7 +370,7 @@ func (p *program) refresh(ctx context.Context, in config.Invocation) error {
 		if params.Name != "" {
 			err = p.printNamed(ctx, h, store, params.Name)
 		} else {
-			err = p.printAll(ctx, h, store)
+			err = p.printAll(ctx, h, store, false)
 		}
 		if err == nil && failed > 0 {
 			err = fmt.Errorf("%d of %d accounts could not be queried", failed, len(accounts))
@@ -390,7 +390,7 @@ func (p *program) list(ctx context.Context, in config.Invocation) error {
 		return err
 	}
 	return h.Run(ctx, commandLog, func(ctx context.Context, store *account.Store) error {
-		return p.printAll(ctx, h, store)
+		return p.printAll(ctx, h, store, true)
 	})
 }
 

@@ -6,17 +6,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/wangzw/baton/internal/account"
+	"github.com/wangzw/baton/internal/assembly"
 	"github.com/wangzw/baton/internal/filelock"
+	"github.com/wangzw/baton/internal/quota"
 	"github.com/wangzw/baton/internal/service"
 )
 
@@ -1183,5 +1188,274 @@ func TestARefusedInstallationKeepsTheService(t *testing.T) {
 	f.refused("already running outside the service", "", "service", "install")
 	if _, err := os.Stat(filepath.Join(filepath.Dir(f.claude), "pid")); err != nil {
 		t.Errorf("the service was stopped: %v", err)
+	}
+}
+
+// read stores readings of the account as if queries had found them: its 5 hours
+// and 7 days used, the given minutes ago. The 5 hours are in the window that
+// the account has now, the 7 days in one that resets three days from now.
+func (f fixture) read(name string, readings ...[3]float64) {
+	f.t.Helper()
+	h, err := assembly.Open(f.home)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	err = h.Run(context.Background(), commandLog, func(ctx context.Context, store *account.Store) error {
+		a, err := store.Get(ctx, name)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		for _, r := range readings {
+			result := quota.Result{
+				FiveHour: &quota.Window{UsedPercentage: r[1], ResetsAt: *a.FiveHourResetsAt},
+				SevenDay: &quota.Window{UsedPercentage: r[2], ResetsAt: now.Add(72 * time.Hour).Unix()},
+			}
+			if err := store.SaveResult(ctx, a, result, false, now.Add(-time.Duration(r[0])*time.Minute)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// TestListForecasts checks that list, and no other command, shows for each
+// account and for the accounts of the group together the use of the last 1, 3
+// and 5 hours and how long the quotas last at it, and says when the group runs
+// out.
+func TestListForecasts(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("b@x.test\n", "login", "b")
+	f.must(goodToken, "add", "--token-file", "-", "token")
+	if got := f.must("", "list"); strings.Contains(got.stdout, "USE/H") {
+		t.Errorf("list forecasts without a reading:\n%s", got.stdout)
+	}
+	f.must("", "set", "b", "--max-5h", "45")
+	f.must("", "enable")
+	// The 5 hours reset in 90 minutes. One account used 5 points of them an hour
+	// before and 60 in the last hour, at 0.2 points of its 7 days each, and has
+	// 10 and 5 points left below its limits. The other was not used and has 4
+	// and 71.
+	f.read("a", [3]float64{300, 0, 74}, [3]float64{240, 5, 75}, [3]float64{180, 10, 76}, [3]float64{120, 15, 77}, [3]float64{60, 20, 78}, [3]float64{0, 80, 90})
+	f.read("b", [3]float64{300, 41, 24}, [3]float64{240, 41, 24}, [3]float64{180, 41, 24}, [3]float64{120, 41, 24}, [3]float64{60, 41, 24}, [3]float64{0, 41, 24})
+	// The use an hour and in how many minutes the quota runs out, -1 for never.
+	// After its 5 hours, the busy account waits 80 minutes for their reset and
+	// then uses up its 7 days. The group goes on with what the other one gives
+	// every 5 hours.
+	type want struct{ perHour, five, perWeek, seven float64 }
+	busy := []want{{60, 10, 12, 105}, {70.0 / 3, 10 / (70.0 / 3) * 60, 14.0 / 3, 128.57}, {16, 37.5, 3.2, 146.25}}
+	idle := []want{{0, -1, 0, -1}, {0, -1, 0, -1}, {0, -1, 0, -1}}
+	both := []want{{60, 14, 12, 2241}, {70.0 / 3, 36, 14.0 / 3, 2321.14}, {16, 52.5, 3.2, 2381.25}}
+
+	got := f.must("", "list")
+	_, forecast, _ := strings.Cut(got.stdout, "\n\n")
+	lines := strings.Split(strings.TrimSuffix(forecast, "\n"), "\n")
+	// An account of which nothing is known has no line.
+	if len(lines) != 4 || strings.Join(strings.Fields(lines[0]), " ") != "NAME USE/H 1H 3H 5H 5H LASTS 1H 3H 5H 7D LASTS 1H 3H 5H" {
+		t.Fatalf("the forecast of list is not a heading, two accounts and their group:\n%s", got.stdout)
+	}
+	// written reports whether a cell says that many minutes, as exactly as it is
+	// written, with the clock going on meanwhile.
+	written := func(cell string, minutes float64) bool {
+		if cell == "ok" || minutes < 0 {
+			return cell == "ok" && minutes < 0
+		}
+		unit := map[byte]float64{'m': 1, 'h': 60, 'd': 1440}[cell[len(cell)-1]]
+		value, err := strconv.ParseFloat(cell[:len(cell)-1], 64)
+		digit := unit
+		if strings.Contains(cell, ".") {
+			digit = unit / 10
+		}
+		return err == nil && unit > 0 && math.Abs(value*unit-minutes) <= digit+2
+	}
+	for i, row := range []struct {
+		name  string
+		wants []want
+	}{{"a", busy}, {"b", idle}, {"group default", both}} {
+		cells, found := strings.CutPrefix(lines[i+1], row.name+" ")
+		fields := strings.Fields(cells)
+		if !found || len(fields) != 9 {
+			t.Errorf("line %d of the forecast is not that of %s with 9 values: %q", i+1, row.name, lines[i+1])
+			continue
+		}
+		for j, w := range row.wants {
+			if rate, err := strconv.ParseFloat(fields[j], 64); err != nil || math.Abs(rate-w.perHour) > 0.5 || !written(fields[3+j], w.five) || !written(fields[6+j], w.seven) {
+				t.Errorf("%s over %d hours is written %s, %s and %s, want %+v", row.name, []int{1, 3, 5}[j], fields[j], fields[3+j], fields[6+j], w)
+			}
+		}
+	}
+	for _, want := range []string{
+		// Of the three forecasts that run out, the one that does so first is told.
+		`at the use of the last hour, the accounts of group "default" run out of their 5-hour quota in 1`,
+		`at the use of the last hour, the accounts of group "default" run out of their 7-day quota in 37h`,
+	} {
+		if !strings.Contains(got.stderr, want) {
+			t.Errorf("list does not say %q:\n%s", want, got.stderr)
+		}
+	}
+
+	var all forecastListing
+	if err := json.Unmarshal([]byte(f.must("", "list", "--json").stdout), &all); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	check := func(name string, got []forecastView, wants []want) {
+		t.Helper()
+		if len(got) != len(wants) {
+			t.Fatalf("%s has %d forecasts", name, len(got))
+		}
+		near := func(a, b float64) bool { return math.Abs(a-b) < 1.5 }
+		same := func(o *outlookView, perHour, lasts float64) bool {
+			return o != nil && near(o.PerHour, perHour) && (o.RunsOutAt == nil) == (lasts < 0) && (lasts < 0 || near(o.RunsOutAt.Sub(now).Minutes(), lasts))
+		}
+		for i, w := range wants {
+			if g := got[i]; g.Hours != []int{1, 3, 5}[i] || !same(g.FiveHour, w.perHour, w.five) || !same(g.SevenDay, w.perWeek, w.seven) {
+				text, _ := json.Marshal(g)
+				t.Errorf("%s over %d hours = %s, want %+v at %s", name, g.Hours, text, w, now.UTC().Format(time.RFC3339))
+			}
+		}
+	}
+	check("a", all.Accounts[0].Forecast, busy)
+	check("b", all.Accounts[1].Forecast, idle)
+	check("group", all.Forecast, both)
+	if unknown := all.Accounts[2].Forecast; len(unknown) != 3 || unknown[0].FiveHour != nil || unknown[2].SevenDay != nil {
+		t.Errorf("forecast of an account without readings = %+v", unknown)
+	}
+
+	// Only list forecasts: the other commands that print the accounts, or one of
+	// them, do not.
+	for _, args := range [][]string{{"show", "a"}, {"set", "a", "--max-7d", "95"}, {"switch", "a"}, {"refresh"}} {
+		if got := f.must("", args...); strings.Contains(got.stdout, "USE/H") || strings.Contains(got.stderr, "run out") {
+			t.Errorf("%v forecasts:\n%s%s", args, got.stdout, got.stderr)
+		}
+		if got := f.must("", append(args, "--json")...); strings.Contains(got.stdout, "forecast") {
+			t.Errorf("%v --json has a forecast: %s", args, got.stdout)
+		}
+	}
+
+	// Without switching there is no group to forecast.
+	f.must("", "disable")
+	if got := f.must("", "list"); strings.Contains(got.stdout, "\ngroup ") || strings.Contains(got.stderr, "run out") || !strings.Contains(got.stdout, "USE/H 1H") {
+		t.Errorf("list with switching off:\n%s%s", got.stdout, got.stderr)
+	}
+	if got := f.must("", "list", "--json"); !strings.Contains(got.stdout, `"forecast": null`+"\n}") {
+		t.Errorf("list --json with switching off: %s", got.stdout)
+	}
+}
+
+// TestListForecastsWhileQueriesFail checks that the account in use still counts
+// for its group after its queries have failed for a while, and that another one
+// does not.
+func TestListForecastsWhileQueriesFail(t *testing.T) {
+	f := newFixture(t)
+	f.setDefault("own@x.test", 3_000_000_000_000)
+	f.must("a@x.test\n", "login", "a")
+	f.must("b@x.test\n", "login", "b")
+	f.must("", "set", "b", "--max-5h", "45")
+	f.must("", "enable")
+	f.must("", "switch", "a")
+	// Both were last read 20 minutes ago. The one in use had 10 points of its 5
+	// hours left then and used 68.3 in the 160 minutes before, the other has 4.
+	f.read("a", [3]float64{320, 0, 74}, [3]float64{260, 5, 75}, [3]float64{200, 10, 76}, [3]float64{140, 15, 77}, [3]float64{80, 20, 78}, [3]float64{20, 80, 90})
+	f.read("b", [3]float64{320, 41, 24}, [3]float64{260, 41, 24}, [3]float64{200, 41, 24}, [3]float64{140, 41, 24}, [3]float64{80, 41, 24}, [3]float64{20, 41, 24})
+	if err := os.WriteFile(filepath.Join(filepath.Dir(f.claude), "keychain-locked"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.run("", "refresh"); got.status != 1 {
+		t.Fatalf("refresh with a locked Keychain: status %d\n%s%s", got.status, got.stdout, got.stderr)
+	}
+	var all forecastListing
+	if err := json.Unmarshal([]byte(f.must("", "list", "--json").stdout), &all); err != nil {
+		t.Fatal(err)
+	}
+	// At 25.6 points an hour, 1.5 of the 10 points are left after 20 minutes.
+	three := all.Forecast[1].FiveHour
+	if three == nil || three.RunsOutAt == nil || math.Abs(three.PerHour-25.6) > 0.5 || math.Abs(time.Until(*three.RunsOutAt).Minutes()-3.4) > 1.5 {
+		text, _ := json.Marshal(all.Forecast)
+		t.Errorf("the group of an account in use whose queries fail = %s", text)
+	}
+}
+
+// TestPrintForecast checks which lines the forecast of list has: none when
+// nothing is known, the accounts of which something is known, and the group
+// whenever there is another line or it is known itself.
+func TestPrintForecast(t *testing.T) {
+	known := []forecastView{{Hours: 1, FiveHour: &outlookView{PerHour: 3}, SevenDay: &outlookView{PerHour: 1}}, {Hours: 3}, {Hours: 5}}
+	unknown := []forecastView{{Hours: 1}, {Hours: 3}, {Hours: 5}}
+	for name, test := range map[string]struct {
+		a, b, together []forecastView
+		want           string
+	}{
+		"nothing known":                    {unknown, unknown, unknown, ""},
+		"no group":                         {known, unknown, nil, "NAME USE/H 1H 3H 5H 5H LASTS 1H 3H 5H 7D LASTS 1H 3H 5H|a 3 - - ok - - ok - -"},
+		"an account and its unknown group": {unknown, known, unknown, "NAME USE/H 1H 3H 5H 5H LASTS 1H 3H 5H 7D LASTS 1H 3H 5H|b 3 - - ok - - ok - -|group g - - - - - - - - -"},
+		"only the group":                   {unknown, unknown, known, "NAME USE/H 1H 3H 5H 5H LASTS 1H 3H 5H 7D LASTS 1H 3H 5H|group g 3 - - ok - - ok - -"},
+	} {
+		var out bytes.Buffer
+		p := &program{stdout: &out, stderr: &bytes.Buffer{}, now: time.Now}
+		if err := p.printForecast([]view{{Name: "a", Forecast: test.a}, {Name: "b", Forecast: test.b}}, "g", test.together); err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			lines = append(lines, strings.Join(strings.Fields(line), " "))
+		}
+		if got := strings.Join(lines, "|"); got != test.want {
+			t.Errorf("%s: the forecast is %q, want %q", name, got, test.want)
+		}
+	}
+}
+
+// TestWarning checks what list says about a group that runs out: nothing while
+// its quota lasts, the forecast that runs out first, and that none is left.
+func TestWarning(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	in := func(minutes int) *outlookView {
+		at := now.Add(time.Duration(minutes) * time.Minute)
+		return &outlookView{RunsOutAt: &at}
+	}
+	five := func(f forecastView) *outlookView { return f.FiveHour }
+	for want, outlooks := range map[string][3]*outlookView{
+		"": {nil, {}, {}},
+		`at the use of the last 3 hours, the accounts of group "g" run out of their 5-hour quota in 20m`: {in(90), in(20), in(45)},
+		`at the use of the last hour, the accounts of group "g" run out of their 5-hour quota in 1.5h`:   {in(90), {}, nil},
+		`the accounts of group "g" have no 5-hour quota left`:                                            {in(0), in(0), in(0)},
+	} {
+		together := []forecastView{{Hours: 1, FiveHour: outlooks[0]}, {Hours: 3, FiveHour: outlooks[1]}, {Hours: 5, FiveHour: outlooks[2]}}
+		if got := warning("g", "5-hour", together, five, now); got != want {
+			t.Errorf("warning = %q, want %q", got, want)
+		}
+	}
+}
+
+// TestForecastTexts checks how the use an hour and the time a quota lasts are
+// written, also when they are not known or the quota lasts until its reset.
+func TestForecastTexts(t *testing.T) {
+	for want, d := range map[string]time.Duration{
+		"0m": -time.Minute, "59m": 59*time.Minute + 59*time.Second, "1.0h": time.Hour, "9.9h": 9*time.Hour + 54*time.Minute,
+		"10h": 9*time.Hour + 58*time.Minute, "99h": 99 * time.Hour, "4.5d": 108 * time.Hour,
+	} {
+		if got := spanText(d); got != want {
+			t.Errorf("spanText(%v) = %q, want %q", d, got, want)
+		}
+	}
+	now := time.Unix(1_000_000, 0)
+	at := now.Add(90 * time.Minute)
+	for _, test := range []struct {
+		outlook     *outlookView
+		rate, lasts string
+	}{
+		{nil, "-", "-"},
+		{&outlookView{}, "0", "ok"},
+		{&outlookView{PerHour: 12.34, RunsOutAt: &at}, "12.3", "1.5h"},
+	} {
+		if rate, lasts := rateText(test.outlook), lastsText(test.outlook, now); rate != test.rate || lasts != test.lasts {
+			t.Errorf("%+v is written %q and %q, want %q and %q", test.outlook, rate, lasts, test.rate, test.lasts)
+		}
 	}
 }

@@ -121,6 +121,22 @@ After a change to another organization, Claude Code may also say that it cannot 
 
 Remote Control stops when the account changes, and it does not show the earlier messages of a session that moved to another account.
 
+## How long the quota lasts
+
+Below the quota, `baton list` shows how fast it is used and how long it lasts:
+
+```text
+NAME           USE/H 1H  3H  5H    5H LASTS 1H  3H  5H    7D LASTS 1H  3H  5H
+```
+
+`USE/H` is the mean use of the 5-hour quota in percentage points an hour, over the last 1, 3 and 5 hours. `5H LASTS` and `7D LASTS` say what happens if that use goes on: the time until the 5-hour or the 7-day quota is used up and its reset must be waited for, or `ok` when it lasts until it has reset. A `-` means that the queries do not tell the use of those hours, because they cover less than three quarters of them. That is so right after an account was added, and after the daemon or the computer was off: two queries that lie further apart than a quarter of the hours do not count at their beginning. An account with nothing but `-` is left out.
+
+The use of an account is what its own queries show, so use on other machines counts too. An account that is signed in is used up at the [limits you set](#settings-of-an-account) for it, one with a token when nothing is left. The queries report whole percentages, and the 7-day one changes too slowly to show the use of an hour. So `baton` takes the use of the 7 days from that of the 5 hours, and from what a point of the 5 hours has cost the account in the last 7 days. Until an account has used 40 points, the cost is that of all accounts together, and 0.3 until they have used 40.
+
+`baton` plays the use forward. The 7-day quota is used only while the 5-hour quota has room, so the waits for the 5 hours are part of how long the 7 days last, and after a reset the next window begins with the first use.
+
+While switching is on, the last line is for the group: the accounts that `baton` may switch to and the one in use. An account whose queries have failed for 15 minutes is not one of them. Their use is added up, together with what your sessions used of any other account, and they are used one after the other, first the one whose quota resets first. `5H LASTS` is the time until none of them has room and the first to have some again waits for its 5 hours, `7D LASTS` the same for the 7 days, or `ok` when that does not happen before each of them has reset once. When the group runs out, `baton list` says so below the table, for the forecast that runs out first. This is the line to watch for work that must not stop: an account that runs out is replaced by another, a group that runs out is not. While the use of one of its accounts is not known, the line shows `-`, unless the group runs out even without that use. The line treats a percentage point of one account like one of another, so it fits accounts of the same plan.
+
 ## Commands
 
 | Command | What it does |
@@ -139,7 +155,7 @@ Remote Control stops when the account changes, and it does not show the earlier 
 | `baton service disable` | Keeps the service from starting at login |
 | `baton service status` | Shows whether the service is installed, running and started at login |
 | `baton service uninstall` | Stops the service and removes it |
-| `baton list` | Shows the quota of all accounts |
+| `baton list` | Shows the quota of all accounts and [how long it lasts](#how-long-the-quota-lasts) |
 | `baton show NAME` | Shows one account in detail, with its last error |
 | `baton refresh [NAME]` | Queries now, without the daemon |
 | `baton set-token NAME` | Verifies and replaces a token; also changes a browser sign-in to a token |
@@ -155,6 +171,8 @@ Every command accepts `--json`:
 | `remove` | `{"removed": "NAME"}` |
 | `version` | `{"version": "..."}` |
 | `daemon` | Nothing; the log goes to standard error, one JSON object per line |
+
+Only `list` adds a `forecast` to every account, and one to the listing for the group, which is `null` while switching is off. It holds one entry for each of the last 1, 3 and 5 hours: `{"hours": 1, "five_hour": {"per_hour": ..., "runs_out_at": ...}, "seven_day": {...}}`. `runs_out_at` is `null` when the quota lasts until it has reset, and a window is `null` when the queries do not tell it.
 
 A failed command exits with status 1, and with `--json` it writes `{"error": "..."}` to standard error. When `refresh` cannot query some accounts, standard output still has the full result, and the `status` and `error` of each account give the reason. A command line that cannot be parsed exits with status 2, and its error is always plain text.
 

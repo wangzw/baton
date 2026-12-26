@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/wangzw/baton/internal/account"
 	"github.com/wangzw/baton/internal/assembly"
+	"github.com/wangzw/baton/internal/poll"
 )
 
 const expiryWarning = 14 * 24 * time.Hour
@@ -27,6 +30,14 @@ type listing struct {
 	Accounts []view  `json:"accounts"`
 }
 
+// forecastListing is the listing as list --json prints it: with the forecast
+// of the accounts of the group that baton may use together, which is null
+// while switching is off.
+type forecastListing struct {
+	listing
+	Forecast []forecastView `json:"forecast"`
+}
+
 // view is one account as show --json prints it.
 type view struct {
 	Name string `json:"name"`
@@ -36,6 +47,9 @@ type view struct {
 	Error    *string        `json:"error"`
 	FiveHour *windowView    `json:"five_hour"`
 	SevenDay *windowView    `json:"seven_day"`
+	// Forecast has one entry for each of the last 1, 3 and 5 hours. Only list
+	// gives it.
+	Forecast []forecastView `json:"forecast,omitempty"`
 	// FetchedAt is when the quota was read, AttemptedAt when a query last ran.
 	FetchedAt   time.Time `json:"fetched_at"`
 	AttemptedAt time.Time `json:"attempted_at"`
@@ -67,12 +81,67 @@ type windowView struct {
 	Reset          bool      `json:"reset"`
 }
 
+// forecastView is what the mean use of the last Hours says about the quota.
+// A window is null when the readings do not tell it.
+type forecastView struct {
+	Hours    int          `json:"hours"`
+	FiveHour *outlookView `json:"five_hour"`
+	SevenDay *outlookView `json:"seven_day"`
+}
+
+// outlookView is how one quota goes on at a mean use. PerHour is that use in
+// percentage points an hour, and RunsOutAt is when the quota is used up and its
+// reset must be waited for, or null.
+type outlookView struct {
+	PerHour   float64    `json:"per_hour"`
+	RunsOutAt *time.Time `json:"runs_out_at"`
+}
+
+func forecastViews(forecasts []poll.Forecast) []forecastView {
+	if forecasts == nil {
+		return nil
+	}
+	all := make([]forecastView, 0, len(forecasts))
+	for _, f := range forecasts {
+		all = append(all, forecastView{Hours: f.Hours, FiveHour: outlookOf(f.FiveHour), SevenDay: outlookOf(f.SevenDay)})
+	}
+	return all
+}
+
+func outlookOf(o *poll.Outlook) *outlookView {
+	if o == nil {
+		return nil
+	}
+	v := &outlookView{PerHour: math.Round(o.PerHour*100) / 100}
+	if !o.RunsOut.IsZero() {
+		at := o.RunsOut.UTC().Truncate(time.Second)
+		v.RunsOutAt = &at
+	}
+	return v
+}
+
 func (p *program) views(h assembly.Home, accounts []account.Account) []view {
 	all := make([]view, 0, len(accounts))
 	for _, a := range accounts {
 		all = append(all, p.view(h, a))
 	}
 	return all
+}
+
+// forecast gives each view what the use of the last hours says about its
+// account, and returns the same for the accounts of group together, which is
+// nil without a group.
+func (p *program) forecast(ctx context.Context, h assembly.Home, store *account.Store, accounts []account.Account, views []view, group string) ([]forecastView, error) {
+	now := p.now()
+	readings, err := store.Readings(ctx, now.Add(-poll.ForecastSpan))
+	if err != nil {
+		return nil, err
+	}
+	each, together := poll.Forecasts(accounts, readings, group, newPoller(h, nil, nil).ActiveDir(), now)
+	for i, a := range accounts {
+		views[i].Forecast = forecastViews(each[a.ID])
+	}
+	return forecastViews(together), nil
 }
 
 func (p *program) view(h assembly.Home, a account.Account) view {
@@ -134,15 +203,28 @@ func writeJSON(w io.Writer, value any) error {
 	return encoder.Encode(value)
 }
 
-func (p *program) printAll(ctx context.Context, h assembly.Home, store *account.Store) error {
+// printAll prints every account, and with forecast also how long the quota
+// lasts at the use of the last hours.
+func (p *program) printAll(ctx context.Context, h assembly.Home, store *account.Store, forecast bool) error {
 	accounts, err := store.List(ctx)
 	if err != nil {
 		return err
 	}
+	group := newPoller(h, nil, nil).Group(accounts)
+	views := p.views(h, accounts)
+	var together []forecastView
+	if forecast {
+		if together, err = p.forecast(ctx, h, store, accounts, views, group); err != nil {
+			return err
+		}
+	}
 	if p.json {
-		all := listing{DaemonRunning: h.DaemonRunning(), Accounts: p.views(h, accounts)}
-		if group := newPoller(h, nil, nil).Group(accounts); group != "" {
+		all := listing{DaemonRunning: h.DaemonRunning(), Accounts: views}
+		if group != "" {
 			all.Switching, all.Group = true, &group
+		}
+		if forecast {
+			return writeJSON(p.stdout, forecastListing{all, together})
 		}
 		return writeJSON(p.stdout, all)
 	}
@@ -150,7 +232,10 @@ func (p *program) printAll(ctx context.Context, h assembly.Home, store *account.
 		_, err = fmt.Fprintln(p.stdout, "No accounts yet. Add one with: baton login NAME")
 		return err
 	}
-	return p.printTable(h, p.views(h, accounts))
+	if err := p.printTable(h, views); err != nil || !forecast {
+		return err
+	}
+	return p.printForecast(views, group, together)
 }
 
 func (p *program) printNamed(ctx context.Context, h assembly.Home, store *account.Store, name string) error {
@@ -196,6 +281,125 @@ func (p *program) printTable(h assembly.Home, all []view) error {
 		p.note("note: the daemon is not running, so the quota is not updated automatically")
 	}
 	return nil
+}
+
+// printForecast prints, for each account and for the accounts of the group
+// together, the use of the 5 hours an hour over the last hours and how long the
+// quotas last at it, and says when the group runs out. Accounts of which
+// nothing is known are left out, and so is all of it when nothing is known.
+func (p *program) printForecast(all []view, group string, together []forecastView) error {
+	now := p.now()
+	type line struct {
+		name     string
+		forecast []forecastView
+	}
+	known := func(forecast []forecastView) bool {
+		return slices.ContainsFunc(forecast, func(f forecastView) bool { return f.FiveHour != nil || f.SevenDay != nil })
+	}
+	var lines []line
+	for _, v := range all {
+		if known(v.Forecast) {
+			lines = append(lines, line{v.Name, v.Forecast})
+		}
+	}
+	if len(lines) == 0 && !known(together) {
+		return nil
+	}
+	if together != nil {
+		lines = append(lines, line{"group " + group, together})
+	}
+	texts := []func(forecastView) string{
+		func(f forecastView) string { return rateText(f.FiveHour) },
+		func(f forecastView) string { return lastsText(f.FiveHour, now) },
+		func(f forecastView) string { return lastsText(f.SevenDay, now) },
+	}
+	rows := [][]string{{"NAME"}}
+	for _, l := range lines {
+		rows = append(rows, []string{l.name})
+	}
+	for i, title := range []string{"USE/H", "5H LASTS", "7D LASTS"} {
+		for j, f := range lines[0].forecast {
+			hours := strconv.Itoa(f.Hours) + "H"
+			if j == 0 {
+				hours = title + " " + hours
+			}
+			rows[0] = append(rows[0], hours)
+		}
+		for n, l := range lines {
+			for _, f := range l.forecast {
+				rows[n+1] = append(rows[n+1], texts[i](f))
+			}
+		}
+	}
+	if _, err := fmt.Fprintln(p.stdout); err != nil {
+		return err
+	}
+	if err := writeTable(p.stdout, rows); err != nil {
+		return err
+	}
+	for _, quota := range []struct {
+		name string
+		of   func(forecastView) *outlookView
+	}{
+		{"5-hour", func(f forecastView) *outlookView { return f.FiveHour }},
+		{"7-day", func(f forecastView) *outlookView { return f.SevenDay }},
+	} {
+		if text := warning(group, quota.name, together, quota.of, now); text != "" {
+			p.note("note: %s", text)
+		}
+	}
+	return nil
+}
+
+// warning says that the accounts of the group run out of a quota, by the
+// forecast that runs out first. It is empty when none does.
+func warning(group, quota string, together []forecastView, of func(forecastView) *outlookView, now time.Time) string {
+	var soonest *time.Time
+	over := ""
+	for _, f := range together {
+		if o := of(f); o != nil && o.RunsOutAt != nil && (soonest == nil || o.RunsOutAt.Before(*soonest)) {
+			soonest, over = o.RunsOutAt, strconv.Itoa(f.Hours)+" hours"
+		}
+	}
+	switch {
+	case soonest == nil:
+		return ""
+	case !soonest.After(now):
+		return fmt.Sprintf("the accounts of group %q have no %s quota left", group, quota)
+	}
+	return fmt.Sprintf("at the use of the last %s, the accounts of group %q run out of their %s quota in %s",
+		strings.Replace(over, "1 hours", "hour", 1), group, quota, spanText(soonest.Sub(now)))
+}
+
+func rateText(o *outlookView) string {
+	if o == nil {
+		return "-"
+	}
+	return strconv.FormatFloat(math.Round(o.PerHour*10)/10, 'f', -1, 64)
+}
+
+// lastsText is how long a quota lasts: "ok" until its reset.
+func lastsText(o *outlookView, now time.Time) string {
+	switch {
+	case o == nil:
+		return "-"
+	case o.RunsOutAt == nil:
+		return "ok"
+	}
+	return spanText(o.RunsOutAt.Sub(now))
+}
+
+func spanText(d time.Duration) string {
+	hours := d.Hours()
+	switch {
+	case d < time.Hour:
+		return strconv.Itoa(max(int(d.Minutes()), 0)) + "m"
+	case hours < 9.95:
+		return strconv.FormatFloat(hours, 'f', 1, 64) + "h"
+	case hours < 99.5:
+		return strconv.FormatFloat(hours, 'f', 0, 64) + "h"
+	}
+	return strconv.FormatFloat(hours/24, 'f', 1, 64) + "d"
 }
 
 func (p *program) printDetail(v view) error {
