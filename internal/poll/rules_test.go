@@ -276,6 +276,14 @@ func TestMeasure(t *testing.T) {
 		t.Errorf("use while the windows began anew = %+v", got)
 	}
 
+	// What an account used while the sessions were not on it for days is not
+	// their use when they come to it, whether its window began anew or not.
+	away := []account.Reading{reading(1, 5*1440, false, 0, 80), reading(1, 0, true, 3, 50), reading(2, 3*1440, false, 0, 10), reading(2, 0, true, 0, 40)}
+	away[0].SevenDayResetsAt = new(sevenReset - 604800)
+	if got := measure(byAccount(away), members, start); got.fair != 0 {
+		t.Errorf("fair after days on other accounts = %v", got.fair)
+	}
+
 	// Two readings a few seconds apart do not make a rate of many points a
 	// minute, and a reading from after now says nothing.
 	near := []account.Reading{reading(1, 10, true, 43, 0), reading(1, 10, true, 44, 0), reading(1, -5, true, 80, 0)}

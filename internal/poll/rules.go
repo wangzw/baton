@@ -118,10 +118,12 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 			p := taken[i-1]
 			five := grown(p.FiveHourUsed, p.FiveHourResetsAt, q.FiveHourUsed, q.FiveHourResetsAt)
 			seven := grown(p.SevenDayUsed, p.SevenDayResetsAt, q.SevenDayUsed, q.SevenDayResetsAt)
-			if (p.InUse || q.InUse) && now.Sub(at) <= sevenDays {
+			gap := time.Duration(q.TakenAt-p.TakenAt) * time.Second
+			// Between two readings that are far apart, others may have used the
+			// account, unless the sessions had it at both.
+			if (p.InUse && q.InUse || (p.InUse || q.InUse) && gap <= longestGap) && now.Sub(at) <= sevenDays {
 				shared += seven
 			}
-			gap := time.Duration(q.TakenAt-p.TakenAt) * time.Second
 			if !q.InUse || gap <= 0 || gap > longestGap {
 				continue
 			}
