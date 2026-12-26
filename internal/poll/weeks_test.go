@@ -37,6 +37,9 @@ type world struct {
 	// failing is the part of the queries that fail, which chance decides.
 	failing float64
 	chance  *rand.Rand
+	// unannounced, when set, changes the quota at the start of each minute the
+	// way the service does without saying so.
+	unannounced func(minute int)
 }
 
 // outcome is what happened from the minute counting began.
@@ -49,6 +52,9 @@ type outcome struct {
 	// they were without. Needless stops had another account with at least 5 and 2
 	// points of room below its limits, and lesser ones with at least 1 and 1.
 	stops, needless, lesser, stalled int
+	// unused are the minutes without quota while another account had at least 5
+	// and 2 points of room.
+	unused int
 	// used is the mean of what each account had used when its 7 days reset.
 	used    []float64
 	visited []bool
@@ -129,6 +135,41 @@ func (w *world) query(i, minute int) {
 	})
 }
 
+// comesBack is how many times a day the service gives an account quota back at
+// a moment it does not announce.
+type comesBack struct {
+	// fiveHours and sevenDays begin that window anew before its reset, and all
+	// does so with both windows of every account at once.
+	fiveHours, sevenDays, all float64
+	// part lowers what is used of both windows, which keep their resets.
+	part float64
+}
+
+// giveBack makes the service give quota back by chance.
+func (w *world) giveBack(often comesBack, seed uint64) {
+	random := rand.New(rand.NewPCG(seed, 5))
+	hit := func(aDay float64) bool { return random.Float64() < aDay/1440 }
+	w.unannounced = func(int) {
+		if hit(often.all) {
+			for i := range w.accounts {
+				w.five[i], w.fiveEnd[i], w.seven[i], w.sevenEnd[i] = 0, 0, 0, 0
+			}
+		}
+		for i := range w.accounts {
+			if hit(often.fiveHours) {
+				w.five[i], w.fiveEnd[i] = 0, 0
+			}
+			if hit(often.sevenDays) {
+				w.seven[i], w.sevenEnd[i] = 0, 0
+			}
+			if hit(often.part) {
+				w.five[i] *= 0.3 + 0.6*random.Float64()
+				w.seven[i] *= 0.3 + 0.6*random.Float64()
+			}
+		}
+	}
+}
+
 // run lets sessions ask for demand, in points of the 5 hours a minute, and
 // counts what happens from the minute from on.
 func (w *world) run(demand []float64, from int) outcome {
@@ -157,6 +198,9 @@ func (w *world) run(demand []float64, from int) outcome {
 				w.seven[i], w.sevenEnd[i] = 0, 0
 			}
 		}
+		if w.unannounced != nil {
+			w.unannounced(minute)
+		}
 		if follow >= 0 && minute >= follow {
 			serving, follow = w.active, -1
 		}
@@ -167,6 +211,9 @@ func (w *world) run(demand []float64, from int) outcome {
 			}
 			if short := given < asked; short && minute >= from {
 				out.stalled++
+				if w.roomFor(serving, 5, 2) {
+					out.unused++
+				}
 				if !stalled {
 					out.stops++
 					switch {
@@ -383,6 +430,105 @@ func TestSuddenBursts(t *testing.T) {
 			t.Logf("%d of %d bursts stopped the sessions while the other account had room", needless, trials)
 			if needless > test.most {
 				t.Errorf("%d of %d bursts stopped the sessions while the other account had room, want at most %d", needless, trials, test.most)
+			}
+		})
+	}
+}
+
+// TestQuotaThatComesBack checks over simulated weeks in which the service resets
+// windows early and gives quota back without announcing it, that the sessions
+// are not without quota while another account has room again, and that the
+// account in use does not change often.
+func TestQuotaThatComesBack(t *testing.T) {
+	const warmUp, days = 7 * 1440, 14
+	for name, test := range map[string]struct {
+		accounts int
+		// week is the use of a week as a part of what the accounts have of their 7
+		// days.
+		week  float64
+		often comesBack
+		seeds []uint64
+		// The most changes a day and in one hour, and the most minutes a day
+		// without quota: at all, and while another account had room.
+		aDay            float64
+		anHour          int
+		stalled, unused float64
+	}{
+		"five accounts with quota to spare": {5, 0.6, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15, part: 4}, []uint64{1, 24}, 4, 4, 0, 0},
+		"more use than three accounts have": {3, 1.8, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15}, []uint64{1, 2}, 6, 7, 80, 0.5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			results := make([]outcome, len(test.seeds))
+			var runs sync.WaitGroup
+			for i, seed := range test.seeds {
+				runs.Go(func() {
+					w := newWorld(account.DefaultGroup, alike(test.accounts), spread(test.accounts))
+					w.giveBack(test.often, seed)
+					// The quota of the 7 days below the limit is 380 points of the 5 hours.
+					results[i] = w.run(work(seed, days, test.week*380*float64(test.accounts)/811), warmUp)
+				})
+			}
+			runs.Wait()
+			var total outcome
+			for _, got := range results {
+				total.days, total.changes = total.days+got.days, total.changes+got.changes
+				total.stalled, total.unused = total.stalled+got.stalled, total.unused+got.unused
+				total.mostInHour = max(total.mostInHour, got.mostInHour)
+			}
+			perDay, stalled, unused := float64(total.changes)/total.days, float64(total.stalled)/total.days, float64(total.unused)/total.days
+			t.Logf("%.2f changes a day, %d in one hour; %.1f minutes a day without quota, %.2f of them while another account had room", perDay, total.mostInHour, stalled, unused)
+			if stalled > test.stalled || unused > test.unused {
+				t.Errorf("%.1f minutes a day without quota, %.2f of them while another account had room, want at most %.1f and %.2f", stalled, unused, test.stalled, test.unused)
+			}
+			if perDay > test.aDay || total.mostInHour > test.anHour {
+				t.Errorf("%.2f changes a day and %d in one hour, want at most %.0f and %d", perDay, total.mostInHour, test.aDay, test.anHour)
+			}
+		})
+	}
+}
+
+// TestAnAccountThatGetsRoomAgainIsUsed checks that sessions which are without
+// quota, because every account is used up, go on within minutes after an
+// account that is not in use got room again before its reset.
+func TestAnAccountThatGetsRoomAgainIsUsed(t *testing.T) {
+	const trials = 100
+	for name, test := range map[string]struct {
+		// used is what the account has used of its 5 hours after, and anew says
+		// that the window begins anew.
+		used float64
+		anew bool
+	}{
+		"reset before its time": {0, true},
+		"given back in part":    {60, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			random := rand.New(rand.NewPCG(11, 1))
+			longest := 0
+			for range trials {
+				w := newWorld(account.DefaultGroup, alike(3), []int{5000, 6000, 7000})
+				for i := range w.accounts {
+					w.five[i], w.fiveEnd[i], w.seven[i] = 100, 200+random.IntN(80), 30
+				}
+				when, which := 40+random.IntN(30), 1+random.IntN(2)
+				w.unannounced = func(minute int) {
+					if minute != when {
+						return
+					}
+					w.five[which] = test.used
+					if test.anew {
+						w.fiveEnd[which] = 0
+					}
+				}
+				// The sessions are without quota from the first minute on.
+				longest = max(longest, w.run(slices.Repeat([]float64{0.05}, 150), 0).stalled-when)
+			}
+			t.Logf("the sessions went on at most %d minutes after the account got room again", longest)
+			// The account is queried within 5 minutes, and the sessions follow a
+			// change 2 minutes later.
+			if longest > 7 {
+				t.Errorf("the sessions went on %d minutes after the account got room again, want at most 7", longest)
 			}
 		})
 	}

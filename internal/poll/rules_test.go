@@ -260,6 +260,17 @@ func TestMeasure(t *testing.T) {
 		t.Errorf("rate from readings 14 minutes apart = %v", got.fiveHour)
 	}
 
+	// Quota that the service gives back is no use, whether the value falls within
+	// its window or the window begins anew, also with more used of it than before.
+	back := []account.Reading{
+		reading(1, 20, true, 10, 5), reading(1, 15, true, 14, 6), reading(1, 10, true, 6, 2), reading(1, 5, true, 8, 3),
+		reading(1, 0, true, 9, 4),
+	}
+	back[4].FiveHourResetsAt, back[4].SevenDayResetsAt = new(fiveReset+18000), new(sevenReset+604800)
+	if got := measure(byAccount(back), members, start); !close(got.fiveHour, 0.8) || !close(got.steady, 6.0/60) || !close(got.fair, 2.0/1440/2) {
+		t.Errorf("use while quota was given back = %+v", got)
+	}
+
 	// Two readings a few seconds apart do not make a rate of many points a
 	// minute, and a reading from after now says nothing.
 	near := []account.Reading{reading(1, 10, true, 43, 0), reading(1, 10, true, 44, 0), reading(1, -5, true, 80, 0)}
