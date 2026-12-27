@@ -126,7 +126,12 @@ Remote Control stops when the account changes, and it does not show the earlier 
 Below the quota, `baton list` shows how fast it is used and how long it lasts:
 
 ```text
-NAME           USE/H 1H  3H  5H    5H LASTS 1H  3H  5H    7D LASTS 1H  3H  5H
+Forecast at the use of the last 1, 3 and 5 hours:
+                         USE/H          5H LASTS       7D LASTS
+   NAME              1H    3H    5H    1H  3H  5H     1H   3H   5H
+*  main             9.5  12.2   7.3    ok  ok  ok    17h  13h  22h
+   second           0.0   8.2  16.2    ok  ok  ok     ok  23h  11h
+   group default    9.5  20.3  23.5    ok  ok  ok    36h  18h  16h
 ```
 
 `USE/H` is the mean use of the 5-hour quota in percentage points an hour, over the last 1, 3 and 5 hours. `5H LASTS` and `7D LASTS` say what happens if that use goes on: the time until the 5-hour or the 7-day quota is used up and its reset must be waited for, or `ok` when it lasts until it has reset. A `-` means that the queries do not tell the use of those hours, because they cover less than three quarters of them. That is so right after an account was added, and after the daemon or the computer was off: two queries that lie further apart than a quarter of the hours do not count at their beginning. An account with nothing but `-` is left out.

@@ -204,7 +204,7 @@ func writeJSON(w io.Writer, value any) error {
 }
 
 // printAll prints every account, and with forecast also how long the quota
-// lasts at the use of the last hours.
+// lasts at the use of the last hours. The two tables then say what they are.
 func (p *program) printAll(ctx context.Context, h assembly.Home, store *account.Store, forecast bool) error {
 	accounts, err := store.List(ctx)
 	if err != nil {
@@ -232,10 +232,16 @@ func (p *program) printAll(ctx context.Context, h assembly.Home, store *account.
 		_, err = fmt.Fprintln(p.stdout, "No accounts yet. Add one with: baton login NAME")
 		return err
 	}
-	if err := p.printTable(h, views); err != nil || !forecast {
+	rows := forecastTable(views, group, together, p.now())
+	if rows != nil {
+		if _, err := fmt.Fprintln(p.stdout, "Quota used:"); err != nil {
+			return err
+		}
+	}
+	if err := p.printTable(h, views); err != nil || rows == nil {
 		return err
 	}
-	return p.printForecast(views, group, together)
+	return p.printForecast(rows, group, together)
 }
 
 func (p *program) printNamed(ctx context.Context, h assembly.Home, store *account.Store, name string) error {
@@ -266,7 +272,7 @@ func (p *program) printTable(h assembly.Home, all []view) error {
 			usedText(v.SevenDay), resetText(v.SevenDay, now), statusText(v), agoText(v.FetchedAt, now),
 		})
 	}
-	if err := writeTable(p.stdout, rows); err != nil {
+	if err := writeTable(p.stdout, rows, slices.Index(rows[0], "5H"), slices.Index(rows[0], "7D")); err != nil {
 		return err
 	}
 	for _, v := range all {
@@ -283,60 +289,78 @@ func (p *program) printTable(h assembly.Home, all []view) error {
 	return nil
 }
 
-// printForecast prints, for each account and for the accounts of the group
-// together, the use of the 5 hours an hour over the last hours and how long the
-// quotas last at it, and says when the group runs out. Accounts of which
-// nothing is known are left out, and so is all of it when nothing is known.
-func (p *program) printForecast(all []view, group string, together []forecastView) error {
-	now := p.now()
+// forecastTable returns the rows of the forecast of list: for each account and
+// for the accounts of the group together, the use of the 5 hours an hour over
+// the last hours and how long the quotas last at it. Accounts of which nothing
+// is known are left out, and there are no rows when nothing is known.
+func forecastTable(all []view, group string, together []forecastView, now time.Time) [][]string {
 	type line struct {
-		name     string
-		forecast []forecastView
+		mark, name string
+		forecast   []forecastView
 	}
 	known := func(forecast []forecastView) bool {
 		return slices.ContainsFunc(forecast, func(f forecastView) bool { return f.FiveHour != nil || f.SevenDay != nil })
 	}
 	var lines []line
+	// The lines begin where printTable begins those of the accounts, which
+	// depends on whether one of them is marked.
+	indent := ""
 	for _, v := range all {
+		mark := ""
+		if v.Active {
+			mark, indent = "*", " "
+		}
 		if known(v.Forecast) {
-			lines = append(lines, line{v.Name, v.Forecast})
+			lines = append(lines, line{mark, v.Name, v.Forecast})
 		}
 	}
 	if len(lines) == 0 && !known(together) {
 		return nil
 	}
 	if together != nil {
-		lines = append(lines, line{"group " + group, together})
+		lines = append(lines, line{"", "group " + group, together})
 	}
-	texts := []func(forecastView) string{
-		func(f forecastView) string { return rateText(f.FiveHour) },
-		func(f forecastView) string { return lastsText(f.FiveHour, now) },
-		func(f forecastView) string { return lastsText(f.SevenDay, now) },
-	}
-	rows := [][]string{{"NAME"}}
+	rows := [][]string{{"", ""}, {indent, "NAME"}}
 	for _, l := range lines {
-		rows = append(rows, []string{l.name})
+		rows = append(rows, []string{l.mark, l.name})
 	}
-	for i, title := range []string{"USE/H", "5H LASTS", "7D LASTS"} {
-		for j, f := range lines[0].forecast {
-			hours := strconv.Itoa(f.Hours) + "H"
-			if j == 0 {
-				hours = title + " " + hours
-			}
-			rows[0] = append(rows[0], hours)
+	for _, column := range []struct {
+		title string
+		text  func(forecastView) string
+	}{
+		{"USE/H", func(f forecastView) string { return rateText(f.FiveHour) }},
+		{"5H LASTS", func(f forecastView) string { return lastsText(f.FiveHour, now) }},
+		{"7D LASTS", func(f forecastView) string { return lastsText(f.SevenDay, now) }},
+	} {
+		cells := make([][]string, len(lines)+1)
+		for _, f := range lines[0].forecast {
+			cells[0] = append(cells[0], strconv.Itoa(f.Hours)+"H")
 		}
 		for n, l := range lines {
 			for _, f := range l.forecast {
-				rows[n+1] = append(rows[n+1], texts[i](f))
+				cells[n+1] = append(cells[n+1], column.text(f))
 			}
 		}
+		under := align(cells, func(int) bool { return true })
+		middle := max(displayWidth(under[0])-displayWidth(column.title), 0) / 2
+		rows[0] = append(rows[0], "  "+strings.Repeat(" ", middle)+column.title)
+		for n, text := range under {
+			rows[n+1] = append(rows[n+1], "  "+text)
+		}
 	}
-	if _, err := fmt.Fprintln(p.stdout); err != nil {
+	return rows
+}
+
+// printForecast prints the rows of the forecast of list, and says when the
+// accounts of the group run out.
+func (p *program) printForecast(rows [][]string, group string, together []forecastView) error {
+	if _, err := fmt.Fprintln(p.stdout, "\nForecast at the use of the last 1, 3 and 5 hours:"); err != nil {
 		return err
 	}
 	if err := writeTable(p.stdout, rows); err != nil {
 		return err
 	}
+	now := p.now()
 	for _, quota := range []struct {
 		name string
 		of   func(forecastView) *outlookView
@@ -375,7 +399,7 @@ func rateText(o *outlookView) string {
 	if o == nil {
 		return "-"
 	}
-	return strconv.FormatFloat(math.Round(o.PerHour*10)/10, 'f', -1, 64)
+	return strconv.FormatFloat(o.PerHour, 'f', 1, 64)
 }
 
 // lastsText is how long a quota lasts: "ok" until its reset.
@@ -507,25 +531,45 @@ func agoText(t, now time.Time) string {
 	}
 }
 
-func writeTable(w io.Writer, rows [][]string) error {
+// writeTable prints rows in columns two spaces apart. The cells of the columns
+// in right stand at the right of their column, the others at its left.
+func writeTable(w io.Writer, rows [][]string, right ...int) error {
+	var text strings.Builder
+	for _, line := range align(rows, func(column int) bool { return slices.Contains(right, column) }) {
+		text.WriteString(strings.TrimRight(line, " "))
+		text.WriteByte('\n')
+	}
+	_, err := io.WriteString(w, text.String())
+	return err
+}
+
+// align lays rows out in columns two spaces apart and returns a line for each
+// row, all of the same width. A cell stands at the right of its column when
+// right holds for the column, and at its left otherwise.
+func align(rows [][]string, right func(column int) bool) []string {
 	widths := make([]int, len(rows[0]))
 	for _, row := range rows {
 		for i, cell := range row {
 			widths[i] = max(widths[i], displayWidth(cell))
 		}
 	}
-	var text strings.Builder
+	lines := make([]string, 0, len(rows))
 	for _, row := range rows {
+		var line strings.Builder
 		for i, cell := range row {
-			text.WriteString(cell)
-			if i < len(row)-1 {
-				text.WriteString(strings.Repeat(" ", widths[i]-displayWidth(cell)+2))
+			if i > 0 {
+				line.WriteString("  ")
+			}
+			space := strings.Repeat(" ", widths[i]-displayWidth(cell))
+			if right(i) {
+				line.WriteString(space + cell)
+			} else {
+				line.WriteString(cell + space)
 			}
 		}
-		text.WriteByte('\n')
+		lines = append(lines, line.String())
 	}
-	_, err := io.WriteString(w, text.String())
-	return err
+	return lines
 }
 
 // displayWidth counts terminal columns, two for a wide character.

@@ -528,6 +528,45 @@ func TestTableAlignsWideCharacters(t *testing.T) {
 	}
 }
 
+// TestTableAlignsToTheRight checks that the cells of the columns that are named
+// stand at the right of their column, and that no line ends with spaces.
+func TestTableAlignsToTheRight(t *testing.T) {
+	var out bytes.Buffer
+	if err := writeTable(&out, [][]string{{"NAME", "5H", "RESETS"}, {"a", "100%", "today"}, {"b", "5%", ""}}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if want := "NAME    5H  RESETS\na     100%  today\nb       5%\n"; out.String() != want {
+		t.Errorf("got\n%swant\n%s", out.String(), want)
+	}
+}
+
+// TestListAlignsTheQuotaToTheRight checks that the used quota of the accounts
+// stands at the right of its columns.
+func TestListAlignsTheQuotaToTheRight(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	window := func(used float64) *windowView {
+		return &windowView{UsedPercentage: &used, ResetsAt: now.Add(time.Hour)}
+	}
+	var out bytes.Buffer
+	p := &program{stdout: &out, stderr: &bytes.Buffer{}, now: func() time.Time { return now }}
+	views := []view{
+		{Name: "a", Active: true, Status: account.StatusOK, FiveHour: window(5), SevenDay: window(100), FetchedAt: now},
+		{Name: "b", Status: account.StatusOK, FiveHour: window(41), SevenDay: &windowView{Reset: true}, FetchedAt: now},
+	}
+	if err := p.printTable(assembly.Home(t.TempDir()), views); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(out.String(), "\n")
+	for _, want := range []struct {
+		line        int
+		five, seven string
+	}{{0, " 5H", "   7D"}, {1, " 5%", " 100%"}, {2, "41%", "reset"}} {
+		if line := lines[want.line]; !strings.Contains(line, "  "+want.five+"  ") || !strings.Contains(line, "  "+want.seven+"  ") {
+			t.Errorf("line %d does not have %q and %q at the right of their columns:\n%s", want.line, want.five, want.seven, out.String())
+		}
+	}
+}
+
 func TestLoginNamesTheAccount(t *testing.T) {
 	f := newFixture(t)
 	if got := f.must("a@x.test\n", "login", "--email", "A@X.test", "a"); !strings.Contains(got.stderr, "Signed in as a@x.test (Org)") {
@@ -1232,7 +1271,8 @@ func TestListForecasts(t *testing.T) {
 	f.must("a@x.test\n", "login", "a")
 	f.must("b@x.test\n", "login", "b")
 	f.must(goodToken, "add", "--token-file", "-", "token")
-	if got := f.must("", "list"); strings.Contains(got.stdout, "USE/H") {
+	// With nothing to forecast there is one table, which needs no title.
+	if got := f.must("", "list"); strings.Contains(got.stdout, "USE/H") || !strings.HasPrefix(got.stdout, "   NAME") && !strings.HasPrefix(got.stdout, "  NAME") {
 		t.Errorf("list forecasts without a reading:\n%s", got.stdout)
 	}
 	f.must("", "set", "b", "--max-5h", "45")
@@ -1253,11 +1293,15 @@ func TestListForecasts(t *testing.T) {
 	both := []want{{60, 14, 12, 2241}, {70.0 / 3, 36, 14.0 / 3, 2321.14}, {16, 52.5, 3.2, 2381.25}}
 
 	got := f.must("", "list")
-	_, forecast, _ := strings.Cut(got.stdout, "\n\n")
+	quota, forecast, _ := strings.Cut(got.stdout, "\n\n")
 	lines := strings.Split(strings.TrimSuffix(forecast, "\n"), "\n")
+	// Each of the two tables says what it is.
+	if !strings.HasPrefix(quota, "Quota used:\n") || lines[0] != "Forecast at the use of the last 1, 3 and 5 hours:" {
+		t.Fatalf("the tables of list have no titles:\n%s", got.stdout)
+	}
 	// An account of which nothing is known has no line.
-	if len(lines) != 4 || strings.Join(strings.Fields(lines[0]), " ") != "NAME USE/H 1H 3H 5H 5H LASTS 1H 3H 5H 7D LASTS 1H 3H 5H" {
-		t.Fatalf("the forecast of list is not a heading, two accounts and their group:\n%s", got.stdout)
+	if lines = lines[1:]; len(lines) != 5 || strings.Join(strings.Fields(lines[0]+lines[1]), " ") != "USE/H 5H LASTS 7D LASTS NAME 1H 3H 5H 1H 3H 5H 1H 3H 5H" {
+		t.Fatalf("the forecast of list is not a heading of two lines, two accounts and their group:\n%s", got.stdout)
 	}
 	// written reports whether a cell says that many minutes, as exactly as it is
 	// written, with the clock going on meanwhile.
@@ -1277,10 +1321,11 @@ func TestListForecasts(t *testing.T) {
 		name  string
 		wants []want
 	}{{"a", busy}, {"b", idle}, {"group default", both}} {
-		cells, found := strings.CutPrefix(lines[i+1], row.name+" ")
+		// The account in use has its mark here as well.
+		cells, found := strings.CutPrefix(strings.TrimLeft(lines[i+2], "* "), row.name+" ")
 		fields := strings.Fields(cells)
 		if !found || len(fields) != 9 {
-			t.Errorf("line %d of the forecast is not that of %s with 9 values: %q", i+1, row.name, lines[i+1])
+			t.Errorf("line %d of the forecast is not that of %s with 9 values: %q", i+2, row.name, lines[i+2])
 			continue
 		}
 		for j, w := range row.wants {
@@ -1330,7 +1375,7 @@ func TestListForecasts(t *testing.T) {
 	// Only list forecasts: the other commands that print the accounts, or one of
 	// them, do not.
 	for _, args := range [][]string{{"show", "a"}, {"set", "a", "--max-7d", "95"}, {"switch", "a"}, {"refresh"}} {
-		if got := f.must("", args...); strings.Contains(got.stdout, "USE/H") || strings.Contains(got.stderr, "run out") {
+		if got := f.must("", args...); strings.Contains(got.stdout, "USE/H") || strings.Contains(got.stdout, "Quota used") || strings.Contains(got.stderr, "run out") {
 			t.Errorf("%v forecasts:\n%s%s", args, got.stdout, got.stderr)
 		}
 		if got := f.must("", append(args, "--json")...); strings.Contains(got.stdout, "forecast") {
@@ -1340,7 +1385,7 @@ func TestListForecasts(t *testing.T) {
 
 	// Without switching there is no group to forecast.
 	f.must("", "disable")
-	if got := f.must("", "list"); strings.Contains(got.stdout, "\ngroup ") || strings.Contains(got.stderr, "run out") || !strings.Contains(got.stdout, "USE/H 1H") {
+	if got := f.must("", "list"); strings.Contains(got.stdout, "\ngroup ") || strings.Contains(got.stderr, "run out") || !strings.Contains(got.stdout, "USE/H") {
 		t.Errorf("list with switching off:\n%s%s", got.stdout, got.stderr)
 	}
 	if got := f.must("", "list", "--json"); !strings.Contains(got.stdout, `"forecast": null`+"\n}") {
@@ -1381,10 +1426,25 @@ func TestListForecastsWhileQueriesFail(t *testing.T) {
 	}
 }
 
-// TestPrintForecast checks which lines the forecast of list has: none when
+// forecastText is the forecast of list as it is printed, without what stands
+// above it.
+func forecastText(t *testing.T, all []view, group string, together []forecastView, now time.Time) string {
+	t.Helper()
+	rows := forecastTable(all, group, together, now)
+	if rows == nil {
+		return ""
+	}
+	var out bytes.Buffer
+	if err := writeTable(&out, rows); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+// TestForecastTable checks which lines the forecast of list has: none when
 // nothing is known, the accounts of which something is known, and the group
 // whenever there is another line or it is known itself.
-func TestPrintForecast(t *testing.T) {
+func TestForecastTable(t *testing.T) {
 	known := []forecastView{{Hours: 1, FiveHour: &outlookView{PerHour: 3}, SevenDay: &outlookView{PerHour: 1}}, {Hours: 3}, {Hours: 5}}
 	unknown := []forecastView{{Hours: 1}, {Hours: 3}, {Hours: 5}}
 	for name, test := range map[string]struct {
@@ -1392,21 +1452,79 @@ func TestPrintForecast(t *testing.T) {
 		want           string
 	}{
 		"nothing known":                    {unknown, unknown, unknown, ""},
-		"no group":                         {known, unknown, nil, "NAME USE/H 1H 3H 5H 5H LASTS 1H 3H 5H 7D LASTS 1H 3H 5H|a 3 - - ok - - ok - -"},
-		"an account and its unknown group": {unknown, known, unknown, "NAME USE/H 1H 3H 5H 5H LASTS 1H 3H 5H 7D LASTS 1H 3H 5H|b 3 - - ok - - ok - -|group g - - - - - - - - -"},
-		"only the group":                   {unknown, unknown, known, "NAME USE/H 1H 3H 5H 5H LASTS 1H 3H 5H 7D LASTS 1H 3H 5H|group g 3 - - ok - - ok - -"},
+		"no group":                         {known, unknown, nil, "USE/H 5H LASTS 7D LASTS|NAME 1H 3H 5H 1H 3H 5H 1H 3H 5H|a 3.0 - - ok - - ok - -"},
+		"an account and its unknown group": {unknown, known, unknown, "USE/H 5H LASTS 7D LASTS|NAME 1H 3H 5H 1H 3H 5H 1H 3H 5H|b 3.0 - - ok - - ok - -|group g - - - - - - - - -"},
+		"only the group":                   {unknown, unknown, known, "USE/H 5H LASTS 7D LASTS|NAME 1H 3H 5H 1H 3H 5H 1H 3H 5H|group g 3.0 - - ok - - ok - -"},
 	} {
-		var out bytes.Buffer
-		p := &program{stdout: &out, stderr: &bytes.Buffer{}, now: time.Now}
-		if err := p.printForecast([]view{{Name: "a", Forecast: test.a}, {Name: "b", Forecast: test.b}}, "g", test.together); err != nil {
-			t.Fatal(err)
-		}
+		text := forecastText(t, []view{{Name: "a", Forecast: test.a}, {Name: "b", Forecast: test.b}}, "g", test.together, time.Now())
 		var lines []string
-		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
 			lines = append(lines, strings.Join(strings.Fields(line), " "))
 		}
 		if got := strings.Join(lines, "|"); got != test.want {
 			t.Errorf("%s: the forecast is %q, want %q", name, got, test.want)
+		}
+	}
+}
+
+// TestForecastLayout checks how the forecast of list is laid out: each title
+// stands over the middle of its three columns, the values stand at the right of
+// theirs, and the lines begin where those of the accounts above them do.
+func TestForecastLayout(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	// A forecast for each of the hours, from the use an hour and in how many
+	// minutes the 5 hours and the 7 days run out: never with 0, and not known
+	// below it.
+	forecast := func(perHour [3]float64, five, seven [3]int) []forecastView {
+		outlook := func(perHour float64, minutes int) *outlookView {
+			o := &outlookView{PerHour: perHour}
+			switch {
+			case minutes < 0:
+				return nil
+			case minutes > 0:
+				at := now.Add(time.Duration(minutes) * time.Minute)
+				o.RunsOutAt = &at
+			}
+			return o
+		}
+		var all []forecastView
+		for i, hours := range []int{1, 3, 5} {
+			all = append(all, forecastView{Hours: hours, FiveHour: outlook(perHour[i], five[i]), SevenDay: outlook(perHour[i]/5, seven[i])})
+		}
+		return all
+	}
+	none := [3]int{-1, -1, -1}
+	busy := forecast([3]float64{9.5, 12.2, 7.3}, [3]int{}, [3]int{1020, 780, 1320})
+	idle := forecast([3]float64{0, 8.2, 16.2}, [3]int{0, 0, 45}, [3]int{0, 1380, 660})
+	both := forecast([3]float64{9.5, 0, 23.5}, [3]int{0, -1, 150}, [3]int{2160, -1, 960})
+	for name, test := range map[string]struct {
+		all      []view
+		together []forecastView
+		want     string
+	}{
+		"accounts and their group": {
+			[]view{{Name: "main", Active: true, Forecast: busy}, {Name: "second", Forecast: idle}}, both,
+			"                         USE/H           5H LASTS        7D LASTS\n" +
+				"   NAME              1H    3H    5H    1H  3H    5H     1H   3H   5H\n" +
+				"*  main             9.5  12.2   7.3    ok  ok    ok    17h  13h  22h\n" +
+				"   second           0.0   8.2  16.2    ok  ok   45m     ok  23h  11h\n" +
+				"   group default    9.5     -  23.5    ok   -  2.5h    36h    -  16h\n",
+		},
+		"the account in use has no line": {
+			[]view{{Name: "a", Active: true, Forecast: forecast([3]float64{}, none, none)}, {Name: "b", Forecast: forecast([3]float64{2, 0, 0}, [3]int{0, -1, -1}, none)}}, nil,
+			"              USE/H        5H LASTS      7D LASTS\n" +
+				"   NAME     1H  3H  5H    1H  3H  5H    1H  3H  5H\n" +
+				"   b       2.0   -   -    ok   -   -     -   -   -\n",
+		},
+		"no account in use": {
+			[]view{{Name: "a", Forecast: forecast([3]float64{2, 0, 0}, [3]int{0, -1, -1}, none)}}, nil,
+			"             USE/H        5H LASTS      7D LASTS\n" +
+				"  NAME     1H  3H  5H    1H  3H  5H    1H  3H  5H\n" +
+				"  a       2.0   -   -    ok   -   -     -   -   -\n",
+		},
+	} {
+		if got := forecastText(t, test.all, "default", test.together, now); got != test.want {
+			t.Errorf("%s: the forecast is\n%swant\n%s", name, got, test.want)
 		}
 	}
 }
@@ -1451,7 +1569,8 @@ func TestForecastTexts(t *testing.T) {
 		rate, lasts string
 	}{
 		{nil, "-", "-"},
-		{&outlookView{}, "0", "ok"},
+		{&outlookView{}, "0.0", "ok"},
+		{&outlookView{PerHour: 12}, "12.0", "ok"},
 		{&outlookView{PerHour: 12.34, RunsOutAt: &at}, "12.3", "1.5h"},
 	} {
 		if rate, lasts := rateText(test.outlook), lastsText(test.outlook, now); rate != test.rate || lasts != test.lasts {
