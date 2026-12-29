@@ -34,7 +34,7 @@ baton add spare --token-file token.txt     # or reads it from a file
 Then start the daemon and look at the quota:
 
 ```bash
-baton daemon    # runs in the foreground, queries every 5 minutes by default
+baton daemon    # runs in the foreground, queries more often the faster the quota is used
 baton list
 ```
 
@@ -57,7 +57,7 @@ After each round of queries the daemon looks at the account in use and switches 
 
 The last one does not apply to an account you chose with `baton switch NAME`.
 
-`baton` takes the rate of your sessions from its own queries. While another account could take over, it queries the account in use every 5 minutes, and more often the less room the account has left, up to once a minute, so that many sessions starting at once are noticed before the quota is gone. In each round it queries the account in use first and decides at once, so that a slow query of another account does not delay a switch.
+`baton` takes the rate of your sessions from its own queries. While another account could take over, it queries the account in use not only [as often as its use asks for](#how-the-quota-is-read), but also more often the less room the account has left, up to once a minute, so that many sessions starting at once are noticed before the quota is gone. Once its room asks for a query every 5 minutes or more often, and also when it is used up, its sign-in has expired or it is not set to `auto`, `baton` queries the accounts that could follow at least every 5 minutes. In each round it queries the account in use first and decides at once, so that a slow query of another account does not delay a switch.
 
 To compare two accounts, `baton` works out two numbers for each:
 
@@ -66,7 +66,7 @@ To compare two accounts, `baton` works out two numbers for each:
 
 It switches for balance when another account is expected to have 20 percentage points more of its 7-day quota left, or would lack 40 points less of its 5-hour quota, or both together amount to as much, such as 10 points of the first and 20 of the second. The two are added, so a disadvantage in one counts against an advantage in the other. Smaller differences are accepted, because every switch may cost prompt cache.
 
-The account that follows must be able to serve for 15 minutes, at the rate of your sessions or at 1 point of the 5-hour quota a minute if they use less. When the account in use runs out and no other can, the one that lasts longest follows, provided it lasts at least 1.5 times as long as the one in use. An account with less than 5 points of its 5-hour quota or 2 points of its 7-day quota below its limits follows only an account that has reached a limit or lost its sign-in, and `baton enable` and `baton switch` choose it only when there is no other. An account whose latest query failed can still follow for 15 minutes after its last successful query. If no account qualifies, `baton` does not switch.
+The account that follows must be able to serve for 15 minutes, at the rate of your sessions or at 1 point of the 5-hour quota a minute if they use less. When the account in use runs out and no other can, the one that lasts longest follows, provided it lasts at least 1.5 times as long as the one in use. An account with less than 5 points of its 5-hour quota or 2 points of its 7-day quota below its limits follows only an account that has reached a limit or lost its sign-in, and `baton enable` and `baton switch` choose it only when there is no other. An account whose latest query failed can still follow for 20 minutes after its last successful query. If no account qualifies, `baton` does not switch.
 
 `baton` compares percentages and does not know that plans differ in size. Only accounts registered with `baton login` take part; accounts added with a `setup-token` token do not.
 
@@ -140,7 +140,7 @@ The use of an account is what its own queries show, so use on other machines cou
 
 `baton` plays the use forward. The 7-day quota is used only while the 5-hour quota has room, so the waits for the 5 hours are part of how long the 7 days last, and after a reset the next window begins with the first use.
 
-While switching is on, the last line is for the group: the accounts that `baton` may switch to and the one in use. An account whose queries have failed for 15 minutes is not one of them. Their use is added up, together with what your sessions used of any other account, and they are used one after the other, first the one whose quota resets first. `5H LASTS` is the time until none of them has room and the first to have some again waits for its 5 hours, `7D LASTS` the same for the 7 days, or `ok` when that does not happen before each of them has reset once. When the group runs out, `baton list` says so below the table, for the forecast that runs out first. This is the line to watch for work that must not stop: an account that runs out is replaced by another, a group that runs out is not. While the use of one of its accounts is not known, the line shows `-`, unless the group runs out even without that use. The line treats a percentage point of one account like one of another, so it fits accounts of the same plan.
+While switching is on, the last line is for the group: the accounts that `baton` may switch to and the one in use. An account whose queries have failed for 20 minutes is not one of them. Their use is added up, together with what your sessions used of any other account, and they are used one after the other, first the one whose quota resets first. `5H LASTS` is the time until none of them has room and the first to have some again waits for its 5 hours, `7D LASTS` the same for the 7 days, or `ok` when that does not happen before each of them has reset once. When the group runs out, `baton list` says so below the table, for the forecast that runs out first. This is the line to watch for work that must not stop: an account that runs out is replaced by another, a group that runs out is not. While the use of one of its accounts is not known, the line shows `-`, unless the group runs out even without that use. The line treats a percentage point of one account like one of another, so it fits accounts of the same plan.
 
 ## Commands
 
@@ -181,13 +181,13 @@ Only `list` adds a `forecast` to every account, and one to the listing for the g
 
 A failed command exits with status 1, and with `--json` it writes `{"error": "..."}` to standard error. When `refresh` cannot query some accounts, standard output still has the full result, and the `status` and `error` of each account give the reason. A command line that cannot be parsed exits with status 2, and its error is always plain text.
 
-Some options can also be set through environment variables: `BATON_HOME`, `BATON_CLAUDE`, `BATON_INTERVAL` and `BATON_TIMEOUT`.
+Some options can also be set through environment variables: `BATON_HOME`, `BATON_CLAUDE` and `BATON_TIMEOUT`.
 
 ## How the quota is read
 
-Each query runs `claude -p` once with the account's token or sign-in and reads the 5-hour and 7-day windows from the `rate_limit_event` in the output. Every query is a real model request that uses a little quota, which is why the interval cannot be shorter than 5 minutes. Only the account in use is queried more often, and every 5 minutes even with a longer interval, as described under [Automatic account switching](#automatic-account-switching). `baton` keeps the results of the last 8 days to work out how fast and how evenly the accounts are used.
+Each query runs `claude -p` once with the account's token or sign-in and reads the 5-hour and 7-day windows from the `rate_limit_event` in the output. Every query is a real model request that uses a little quota, so `baton` queries an account only as often as its use asks for: about once for every 5 percentage points of its 5-hour quota, but at least every 10 minutes and at most once a minute. It goes by the fastest use that the queries of the last 20 minutes show, on whatever machine it was, so it speeds up with the first query that shows more use and slows down 20 minutes after the use has ended. While it does not know the use, as after an account was added or the computer slept, it queries every 5 minutes or more often, and an account that is used up every 5 minutes. The account in use and those that could follow it may be queried more often, as described under [Automatic account switching](#automatic-account-switching). `baton` keeps the results of the last 8 days to work out how fast and how evenly the accounts are used.
 
-When a query fails, `baton` keeps the last known quota and retries after 5 minutes, then doubles the wait each time up to 30 minutes, or up to the query interval if that is longer. For the account in use the first retry comes as soon as its next query would have. After a success the normal interval applies again. A query during which the computer slept counts as failed, because it does not tell whether the quota was read before or after. An account whose token or sign-in is no longer valid is not queried on schedule until you replace the token, sign in again or `refresh` it successfully. Once a window has passed its reset time, the old percentage is no longer shown, and `used_percentage` is `null` in JSON.
+When a query fails, `baton` keeps the last known quota and retries after 5 minutes, or sooner if its next query would have come sooner, then doubles the wait each time up to 30 minutes, but does not wait longer than the failures have lasted. After a success the normal schedule applies again. A query during which the computer slept counts as failed, because it does not tell whether the quota was read before or after. An account whose token or sign-in is no longer valid is not queried on schedule until you replace the token, sign in again or `refresh` it successfully. Once a window has passed its reset time, the old percentage is no longer shown, and `used_percentage` is `null` in JSON.
 
 Weekly quotas per model are not available. For accounts with a token, the email address, plan and expiry are not available either: you choose the name, `baton` cannot check which account it belongs to, and the expiry shown is an estimate of one year after the token was entered.
 
@@ -219,7 +219,7 @@ While the service is stopped, quotas are not queried and accounts are not switch
 
 On macOS this is a launchd user agent that logs to `~/.baton/daemon.log`, with errors at startup in `~/.baton/daemon-errors.log`. The log is rotated at 5 MB and three old files are kept, so the logs never take more than about 21 MB. On Linux it is a systemd user service: read its log with `journalctl --user -u baton`, whose size the journal limits, and run `loginctl enable-linger` if it should keep running after you log out.
 
-The service remembers the paths of `baton` and `claude`, options such as `--interval`, and the proxy settings from the time of installation. Run `baton service install` again after moving a program or changing the proxy or an option; options you do not give stay as they were, and a disabled service stays disabled. Do the same after rebuilding or upgrading `baton`, because the running service keeps the old version until then. Stop a `baton daemon` that runs in the foreground before installing the service.
+The service remembers the paths of `baton` and `claude`, options such as `--timeout`, and the proxy settings from the time of installation. Run `baton service install` again after moving a program or changing the proxy or an option; options you do not give stay as they were, and a disabled service stays disabled. Do the same after rebuilding or upgrading `baton`, because the running service keeps the old version until then. The option `--interval` of earlier versions and its variable `BATON_INTERVAL` are deprecated and do nothing; install the service again to remove it from there, because a later version will not start with it. Stop a `baton daemon` that runs in the foreground before installing the service.
 
 The service runs the `baton` that installed it, from where that file is. Install the program to its final place first.
 

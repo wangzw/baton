@@ -33,8 +33,8 @@ func (p *program) installService(ctx context.Context, in config.Invocation) erro
 	p.json = params.JSON
 	installed := service.Installed()
 	p.keepOptions(&params)
-	if params.Interval < minInterval {
-		return errInterval
+	if params.Interval != 0 {
+		p.note("note: %s", intervalIgnored)
 	}
 	h, err := assembly.Open(params.Home)
 	if err != nil {
@@ -69,7 +69,7 @@ func (p *program) installService(ctx context.Context, in config.Invocation) erro
 	}
 	command := []string{
 		executable, "daemon", "--home", string(h), "--claude", querier.Claude,
-		"--interval", params.Interval.String(), "--timeout", params.Timeout.String(),
+		"--timeout", params.Timeout.String(),
 	}
 	if runtime.GOOS == "darwin" {
 		// launchd never shortens a file. On Linux the journal limits itself.
@@ -128,7 +128,9 @@ func (p *program) keepOptions(params *installParams) {
 			keep(name)
 		}
 	}
-	duration(&params.Interval, "interval", defaultInterval)
+	if old, err := time.ParseDuration(old["interval"]); err == nil && old != oldInterval && params.Interval == 0 {
+		params.Interval = old
+	}
 	duration(&params.Timeout, "timeout", defaultTimeout)
 	if len(kept) > 0 {
 		p.note("note: kept from the installed service: %s", strings.Join(kept, " "))

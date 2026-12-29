@@ -21,6 +21,7 @@ import (
 
 	"github.com/vislake/speed/pkg/clock"
 	"github.com/vislake/speed/pkg/config"
+	"github.com/vislake/speed/pkg/log"
 
 	"github.com/wangzw/baton/internal/account"
 	"github.com/wangzw/baton/internal/assembly"
@@ -34,8 +35,6 @@ const (
 	maxNameLength = 64
 	maxTokenBytes = 4096
 )
-
-var errInterval = fmt.Errorf("--interval must be at least %s, because every query uses quota", minInterval)
 
 // commandLog lets only errors through, because commands print their own messages.
 var commandLog = assembly.Log{Level: "error", Format: "text"}
@@ -65,9 +64,6 @@ func (p *program) daemon(ctx context.Context, in config.Invocation) error {
 		return err
 	}
 	p.json = params.JSON
-	if params.Interval < minInterval {
-		return errInterval
-	}
 	h, err := assembly.Open(params.Home)
 	if err != nil {
 		return err
@@ -95,9 +91,12 @@ func (p *program) daemon(ctx context.Context, in config.Invocation) error {
 		output.Format = "json"
 	}
 	return h.Run(ctx, output, func(ctx context.Context, _ *account.Store) error {
+		if params.Interval != 0 {
+			log.FromContext(ctx).Warn(intervalIgnored + "; run baton service install to remove it from an installed service")
+		}
 		<-ctx.Done()
 		return nil
-	}, poll.Module(querier, h.Accounts(), params.Interval))
+	}, poll.Module(querier, h.Accounts()))
 }
 
 func (p *program) add(ctx context.Context, in config.Invocation) error {

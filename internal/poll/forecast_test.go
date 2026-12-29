@@ -219,7 +219,7 @@ func TestForecasts(t *testing.T) {
 		read(12, 140, 0, 180, 10, 1800), read(12, 80, 0, 180, 10, 1800), read(12, 20, 0, 180, 10, 1800),
 	}
 	failing := after(12, "failing", stale[5])
-	failing.Status = account.StatusError
+	failing.Status, failing.FetchedAt = account.StatusError, start.Add(-freshFor).Unix()-1
 	accounts = []account.Account{after(1, "busy", busy[5]), failing}
 	_, together = Forecasts(accounts, join(busy, stale), account.DefaultGroup, "busy", start)
 	check("group with an account that cannot be queried", together, alone...)

@@ -36,15 +36,23 @@ const (
 	// at most longestGap apart, which allows for one failed query, and at most
 	// rateWindow old. Their steady rate is the mean over steadyWindow.
 	rateWindow   = 20 * time.Minute
-	longestGap   = 15 * time.Minute
+	longestGap   = 20 * time.Minute
 	steadyWindow = time.Hour
 	// freshFor is how long the last reading of an account is relied on after a
-	// later query of it failed.
-	freshFor = 15 * time.Minute
-	// The account in use is queried at least every slowestPace, so that the rate
-	// of the sessions is known, and at most every fastestPace.
-	fastestPace = time.Minute
-	slowestPace = 5 * time.Minute
+	// later query of it failed: until the retry after the longest wait and a
+	// query that timed out has ended.
+	freshFor = 20 * time.Minute
+	// An account is queried each time it is expected to have used pointsAQuery
+	// of its 5 hours, but at most every fastestPace and at least every
+	// slowestPace: with more time between two readings, a forecast from the last
+	// hour would lack readings.
+	pointsAQuery = 5.0
+	fastestPace  = time.Minute
+	slowestPace  = 10 * time.Minute
+	// readyPace is the time between two queries of an account that is used up,
+	// and the longest one while the use of an account is not known, and for those
+	// that may follow while the one in use may soon have to be left.
+	readyPace = 5 * time.Minute
 	// burstRate is how many points of the 5 hours a minute many sessions at once
 	// may begin to use at any time.
 	burstRate = 2.5
@@ -201,21 +209,95 @@ func ready(a account.Account, now time.Time) bool {
 		a.Status == account.StatusError && now.Sub(time.Unix(a.FetchedAt, 0)) <= freshFor
 }
 
-// pace is the time between two queries of the account in use: a quarter of the
-// time until it reaches a limit, between fastestPace and slowestPace. The rate
-// counts as at least burstRate and a reset is not waited for, so that a burst
-// that begins between two queries is seen before it has used the account up.
-// An account that is used up already is not watched closely.
+// speed is the fastest rate at which the 5 hours of an account were used
+// lately, whoever used them, in points a minute, from its readings in the order
+// they were taken. It is not known when no two of them tell it.
+func speed(taken []account.Reading, now time.Time) (fastest float64, known bool) {
+	var q *account.Reading
+	for i := len(taken) - 1; i >= 0; i-- {
+		p := &taken[i]
+		if p.TakenAt > now.Unix() || p.FiveHourUsed == nil || p.FiveHourResetsAt == nil {
+			continue
+		}
+		if q != nil {
+			if now.Sub(time.Unix(q.TakenAt, 0)) > rateWindow {
+				break
+			}
+			if gap := time.Duration(q.TakenAt-p.TakenAt) * time.Second; gap > 0 && gap <= longestGap {
+				five := grown(p.FiveHourUsed, p.FiveHourResetsAt, q.FiveHourUsed, q.FiveHourResetsAt)
+				// Readings are whole points, so two that are closer say little.
+				fastest, known = max(fastest, five/max(gap, fastestPace).Minutes()), true
+			}
+		}
+		q = p
+	}
+	return fastest, known
+}
+
+// within is that many minutes, between fastestPace and slowestPace.
+func within(minutes float64) time.Duration {
+	return time.Duration(min(max(minutes, fastestPace.Minutes()), slowestPace.Minutes()) * float64(time.Minute))
+}
+
+// paceAt is the time between two queries of an account that is used at rate.
+func paceAt(rate float64) time.Duration {
+	if rate <= 0 {
+		return slowestPace
+	}
+	return within(pointsAQuery / rate)
+}
+
+// schedule is the time between two queries of each account, by its ID. taken
+// are the readings of each account by its ID, and active is the Dir of the
+// account in use, or empty.
+func schedule(accounts []account.Account, taken map[int64][]account.Reading, active, group string, u use, now time.Time) map[int64]time.Duration {
+	paces := make(map[int64]time.Duration, len(accounts))
+	for _, a := range accounts {
+		rate, known := speed(taken[a.ID], now)
+		switch {
+		case exhausted(a, now):
+			// Nothing more can be used, but quota may be given back.
+			paces[a.ID] = readyPace
+		case !known || a.FiveHourUsed == nil:
+			paces[a.ID] = min(paceAt(rate), readyPace)
+		default:
+			paces[a.ID] = paceAt(rate)
+		}
+	}
+	i := slices.IndexFunc(accounts, func(a account.Account) bool { return a.Dir == active })
+	if active == "" || i < 0 {
+		return paces
+	}
+	a, others := accounts[i], without(accounts, active)
+	closely := pace(a, u, now)
+	if !exhausted(a, now) && len(candidates(others, group, true, now)) > 0 {
+		paces[a.ID] = min(paces[a.ID], paceAt(u.fiveHour), closely)
+	}
+	if closely <= readyPace || expired(a, now) || a.Settings.Switching != account.SwitchingAuto {
+		for _, other := range others {
+			if eligible(other, group, now) && other.Settings.Switching != account.SwitchingOff {
+				paces[other.ID] = min(paces[other.ID], readyPace)
+			}
+		}
+	}
+	return paces
+}
+
+// pace is the time between two queries of the account in use that its room asks
+// for: a quarter of the time until it reaches a limit. The rate counts as at
+// least burstRate and a reset is not waited for, so that a burst that begins
+// between two queries is seen before it has used the account up. An account
+// that is used up already is not watched closely.
 func pace(a account.Account, u use, now time.Time) time.Duration {
 	if exhausted(a, now) {
-		return slowestPace
+		return readyPace
 	}
 	u = u.atLeast(burstRate)
 	minutes := fiveHourOf(a, now).room / u.fiveHour
 	if u.sevenDay > 0 {
 		minutes = min(minutes, sevenDayOf(a, now).room/u.sevenDay)
 	}
-	return time.Duration(min(max(minutes/4, fastestPace.Minutes()), slowestPace.Minutes()) * float64(time.Minute))
+	return within(minutes / 4)
 }
 
 // lasts is how long the account can serve the sessions at their rate before it

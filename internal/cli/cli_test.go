@@ -346,7 +346,6 @@ func TestRefusedInput(t *testing.T) {
 	f.refused("standard input is not a terminal", "", "add", "a")
 	f.refused("start or end with a space", "", "add", " a")
 	f.refused("cannot be displayed", "", "add", "a\x1b[31m")
-	f.refused("--interval must be at least", "", "daemon", "--interval", "1m")
 	f.refused("not found; set its path", "", "refresh", "--claude", "no-such-claude")
 	for _, args := range [][]string{{"nonsense"}, {"add"}, {"list", "--nonsense"}} {
 		if got := f.run("", args...); got.status == 0 || got.stderr == "" {
@@ -657,7 +656,6 @@ func TestService(t *testing.T) {
 	f.serviceManager()
 	t.Setenv("HTTPS_PROXY", `http://user:p"a$s%&<@proxy.test`)
 	f.refused("the service is not installed", "", "service", "uninstall")
-	f.refused("--interval must be at least", "", "service", "install", "--interval", "1m")
 	running := func(want bool) {
 		t.Helper()
 		if got := f.must("", "list", "--json"); strings.Contains(got.stdout, `"daemon_running": true`) != want {
@@ -667,7 +665,7 @@ func TestService(t *testing.T) {
 	f.must("", "service", "install")
 	running(true)
 	// Installing again updates the running service.
-	f.must("", "service", "install", "--interval", "10m")
+	f.must("", "service", "install", "--timeout", "3m")
 	running(true)
 	path, err := service.Path()
 	if err != nil {
@@ -679,7 +677,7 @@ func TestService(t *testing.T) {
 		}
 	}
 	content, err := os.ReadFile(path)
-	if err != nil || !strings.Contains(string(content), "10m0s") || !strings.Contains(string(content), "HTTPS_PROXY") {
+	if err != nil || !strings.Contains(string(content), "3m0s") || !strings.Contains(string(content), "HTTPS_PROXY") {
 		t.Errorf("definition = %s, %v", content, err)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
@@ -711,7 +709,7 @@ func TestServiceStartAndStop(t *testing.T) {
 	status(false, false)
 	f.refused("the service is not installed", "", "service", "start")
 	f.refused("the service is not installed", "", "service", "stop")
-	f.must("", "service", "install", "--interval", "10m")
+	f.must("", "service", "install", "--timeout", "3m")
 	status(true, true)
 	for range 2 {
 		f.must("", "service", "stop")
@@ -724,7 +722,7 @@ func TestServiceStartAndStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if content, err := os.ReadFile(path); err != nil || !strings.Contains(string(content), "10m0s") {
+	if content, err := os.ReadFile(path); err != nil || !strings.Contains(string(content), "3m0s") {
 		t.Errorf("stopping changed the definition: %s, %v", content, err)
 	}
 
@@ -1179,7 +1177,7 @@ func TestUpdatingTheServiceKeepsItsOptions(t *testing.T) {
 	f.serviceManager()
 	other := filepath.Join(filepath.Dir(f.home), `other "home" $1 %n & <x> \ y`)
 	t.Setenv("BATON_HOME", "")
-	f.must("", "service", "install", "--home", other, "--interval", "30m", "--timeout", "5m")
+	f.must("", "service", "install", "--home", other, "--timeout", "5m")
 	path, err := service.Path()
 	if err != nil {
 		t.Fatal(err)
@@ -1197,15 +1195,69 @@ func TestUpdatingTheServiceKeepsItsOptions(t *testing.T) {
 	f.must("", "service", "stop")
 	f.must("", "service", "start")
 	f.must("", "service", "status")
-	if got := f.must("", "service", "install"); read() != before || !strings.Contains(got.stderr, "30m0s") {
+	if got := f.must("", "service", "install"); read() != before || !strings.Contains(got.stderr, "5m0s") {
 		t.Errorf("options were lost: %s\nbefore %s\nafter %s", got.stderr, before, read())
 	}
-	f.must("", "service", "install", "--interval", "10m")
-	if after := read(); after != strings.Replace(before, "30m0s", "10m0s", 1) {
+	f.must("", "service", "install", "--timeout", "10m")
+	if after := read(); after != strings.Replace(before, "5m0s", "10m0s", 1) {
 		t.Errorf("before %s\nafter %s", before, after)
 	}
 	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".baton")); !os.IsNotExist(err) {
 		t.Errorf("the usual data directory was used: %v", err)
+	}
+	f.must("", "service", "uninstall")
+}
+
+// TestAnIntervalIsIgnored checks that a service which an earlier version
+// installed with --interval starts, says that the option does nothing, and
+// loses it with a note when it is installed again, and that the option and its
+// variable are noted too.
+func TestAnIntervalIsIgnored(t *testing.T) {
+	f := newFixture(t)
+	f.serviceManager()
+	logFile := filepath.Join(f.home, "old.log")
+	if err := service.Install(context.Background(), service.Definition{
+		Command: []string{os.Args[0], "daemon", "--home", f.home, "--claude", f.claude, "--interval", "30m0s", "--timeout", "3m0s", "--log-file", logFile},
+		Errors:  filepath.Join(f.home, "daemon-errors.log"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		content, _ := os.ReadFile(logFile)
+		if strings.Contains(string(content), "--interval and BATON_INTERVAL are deprecated") && strings.Contains(string(content), "daemon started") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log of the daemon: %s", content)
+		}
+	}
+	path, err := service.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		variable string
+		args     []string
+		noted    bool
+	}{
+		{"", []string{"service", "install"}, true},
+		{"", []string{"service", "install"}, false},
+		{"", []string{"service", "install", "--interval", "1m"}, true},
+		{"30m", []string{"service", "install"}, true},
+	} {
+		if step.variable != "" {
+			t.Setenv("BATON_INTERVAL", step.variable)
+		}
+		got := f.must("", step.args...)
+		if strings.Contains(got.stderr, "--interval and BATON_INTERVAL are deprecated") != step.noted {
+			t.Errorf("%+v: %s", step, got.stderr)
+		}
+		if content, err := os.ReadFile(path); err != nil || strings.Contains(string(content), "--interval") || !strings.Contains(string(content), "3m0s") {
+			t.Errorf("%+v: definition = %s, %v", step, content, err)
+		}
+	}
+	if got := f.run("", "daemon", "--interval", "--json"); got.status == 0 {
+		t.Errorf("an option in place of the interval: status %d, %s", got.status, got.stderr)
 	}
 	f.must("", "service", "uninstall")
 }

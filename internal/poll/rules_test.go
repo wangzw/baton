@@ -85,7 +85,7 @@ func TestDecide(t *testing.T) {
 		"5 hours already reset":         {[]account.Account{fiveHourResetsIn(-1, make("a", 99, 10)), make("b", 0, 10)}, "a", false, 0, use{}, "", ""},
 		"all used":                      {[]account.Account{make("a", 95, 10), make("b", 91, 10)}, "a", false, 0, use{}, "", ""},
 		"a query that failed just now":  {[]account.Account{make("a", 90, 0), failed(make("b", 0, 0), 10)}, "a", false, 0, use{}, "b", "quota nearly used up"},
-		"queries that fail for long":    {[]account.Account{make("a", 90, 0), failed(make("b", 0, 0), 20)}, "a", false, 0, use{}, "", ""},
+		"queries that fail for long":    {[]account.Account{make("a", 90, 0), failed(make("b", 0, 0), 25)}, "a", false, 0, use{}, "", ""},
 		"taken out though none lasts":   {[]account.Account{switching(make("a", 10, 0), off), make("b", 78, 0)}, "a", false, 0, rate(1), "b", "taken out of switching"},
 
 		"even enough":                    {[]account.Account{make("a", 0, 50), make("b", 0, 31)}, "a", false, 0, use{}, "", ""},
@@ -188,17 +188,103 @@ func TestPace(t *testing.T) {
 		use     use
 		want    time.Duration
 	}{
-		"plenty of room":            {signedInAccount("a", 0, 0), use{ratio: 0.3}, 5 * time.Minute},
+		"plenty of room":            {signedInAccount("a", 0, 0), use{ratio: 0.3}, 9 * time.Minute},
 		"room for a short burst":    {signedInAccount("a", 70, 0), use{ratio: 0.3}, 2 * time.Minute},
 		"hardly any room":           {signedInAccount("a", 86, 0), use{ratio: 0.3}, time.Minute},
 		"sessions that use it fast": {signedInAccount("a", 50, 0), use{fiveHour: 5, sevenDay: 1.5, ratio: 0.3}, 2 * time.Minute},
 		"little of the 7 days":      {signedInAccount("a", 0, 89), use{ratio: 0.3}, 2 * time.Minute},
 		"a reset that is near":      {fiveHourResetsIn(3, signedInAccount("a", 70, 0)), use{ratio: 0.3}, 2 * time.Minute},
-		"no ratio is known so far":  {signedInAccount("a", 0, 94), use{}, 5 * time.Minute},
+		"no ratio is known so far":  {signedInAccount("a", 0, 94), use{}, 9 * time.Minute},
 		"used up":                   {signedInAccount("a", 90, 0), use{ratio: 0.3}, 5 * time.Minute},
 	} {
 		if got := pace(test.account, test.use, start); got.Round(time.Second) != test.want {
 			t.Errorf("%s: a query every %s, want %s", name, got, test.want)
+		}
+	}
+}
+
+// TestSchedule checks that an account is queried the sooner the faster it is
+// used, whoever uses it, that the one in use is also watched for its room, and
+// that those which may follow are queried more often before it must be left.
+func TestSchedule(t *testing.T) {
+	reset := start.Unix() + 3*3600
+	// at makes readings of one account from pairs of minutes ago and points used.
+	at := func(pairs ...float64) []account.Reading {
+		var taken []account.Reading
+		for i := 0; i < len(pairs); i += 2 {
+			taken = append(taken, account.Reading{TakenAt: start.Unix() - int64(pairs[i]*60), FiveHourUsed: &pairs[i+1], FiveHourResetsAt: &reset})
+		}
+		return taken
+	}
+	still := at(20, 10, 10, 10, 0, 10)
+	unread := func(taken []account.Reading, i int) []account.Reading {
+		taken[i].FiveHourUsed, taken[i].FiveHourResetsAt = nil, nil
+		return taken
+	}
+	a, b := signedInAccount("a", 0, 0), signedInAccount("b", 0, 0)
+	switching := func(a account.Account, to account.Switching) account.Account {
+		a.Settings.Switching = to
+		return a
+	}
+	unknown := a
+	unknown.FiveHourUsed, unknown.FiveHourResetsAt = nil, nil
+	signedOut := a
+	signedOut.Status = account.StatusLoginRequired
+	elsewhere := b
+	elsewhere.Settings.Group = "other"
+	for name, test := range map[string]struct {
+		a, b account.Account
+		// taken are the readings of a. Those of b show no use.
+		taken  []account.Reading
+		active string
+		use    use
+		// want is the time between two queries of a and of b, in minutes.
+		want [2]float64
+	}{
+		"no readings":                  {a, b, nil, "", use{}, [2]float64{5, 10}},
+		"one reading":                  {a, b, at(0, 50), "", use{}, [2]float64{5, 10}},
+		"readings far apart":           {a, b, at(60, 10, 0, 90), "", use{}, [2]float64{5, 10}},
+		"readings from long ago":       {a, b, at(50, 10, 40, 10), "", use{}, [2]float64{5, 10}},
+		"a reading from the future":    {a, b, at(20, 10, 10, 10, -5, 90), "", use{}, [2]float64{10, 10}},
+		"no use":                       {a, b, still, "", use{}, [2]float64{10, 10}},
+		"half a point a minute":        {a, b, at(10, 10, 0, 15), "", use{}, [2]float64{10, 10}},
+		"a point a minute":             {a, b, at(10, 10, 0, 20), "", use{}, [2]float64{5, 10}},
+		"faster than any":              {a, b, at(5, 10, 0, 60), "", use{}, [2]float64{1, 10}},
+		"a point within seconds":       {a, b, at(10, 10, 0.1, 10, 0, 11), "", use{}, [2]float64{5, 10}},
+		"used fast before":             {a, b, at(30, 10, 21, 40, 11, 40, 1, 40), "", use{}, [2]float64{10, 10}},
+		"after a failed query":         {a, b, at(16, 10, 0, 42), "", use{}, [2]float64{2.5, 10}},
+		"a reading without 5 hours":    {a, b, unread(at(10, 10, 5, 0, 0, 30), 1), "", use{}, [2]float64{2.5, 10}},
+		"the 5 hours are not known":    {unknown, b, unread(at(20, 10, 10, 10, 0, 0), 2), "", use{}, [2]float64{5, 10}},
+		"used up fast":                 {signedInAccount("a", 90, 0), b, at(5, 10, 0, 90), "", use{}, [2]float64{5, 10}},
+		"in use with little room":      {signedInAccount("a", 70, 0), b, still, "a", use{}, [2]float64{2, 5}},
+		"in use with much room":        {a, b, still, "a", use{}, [2]float64{9, 10}},
+		"in use, 5 hours not known":    {unknown, b, still, "a", use{}, [2]float64{5, 10}},
+		"sessions that came from b":    {a, b, still, "a", use{fiveHour: 1.25}, [2]float64{4, 10}},
+		"in use and used up":           {signedInAccount("a", 90, 0), signedInAccount("b", 90, 0), still, "a", use{}, [2]float64{5, 5}},
+		"in use, used up fast":         {signedInAccount("a", 90, 0), b, at(5, 10, 0, 90), "a", use{fiveHour: 5}, [2]float64{5, 5}},
+		"in use and signed out":        {signedOut, b, still, "a", use{}, [2]float64{9, 5}},
+		"a reserve in use":             {switching(a, account.SwitchingReserve), b, still, "a", use{}, [2]float64{9, 5}},
+		"another that is off":          {signedInAccount("a", 70, 0), switching(b, account.SwitchingOff), still, "a", use{}, [2]float64{10, 10}},
+		"another in a different group": {signedInAccount("a", 70, 0), elsewhere, still, "a", use{}, [2]float64{10, 10}},
+	} {
+		a, b := test.a, test.b
+		a.ID, b.ID = 1, 2
+		got := schedule([]account.Account{a, b}, map[int64][]account.Reading{1: test.taken, 2: still}, test.active, a.Settings.Group, test.use, start)
+		if got[1].Minutes() != test.want[0] || got[2].Minutes() != test.want[1] {
+			t.Errorf("%s: a query every %s and %s, want %v minutes", name, got[1], got[2], test.want)
+		}
+	}
+}
+
+// TestReadyOutlastsAFailedQuery checks that an account can still follow when
+// one query of it timed out after the longest wait, until the next one ends.
+func TestReadyOutlastsAFailedQuery(t *testing.T) {
+	a := signedInAccount("a", 0, 0)
+	a.Status = account.StatusError
+	for minutes, want := range map[int]bool{18: true, 21: false} {
+		a.FetchedAt = start.Add(-time.Duration(minutes) * time.Minute).Unix()
+		if ready(a, start) != want {
+			t.Errorf("%d minutes after the last quota: ready is not %v", minutes, want)
 		}
 	}
 }

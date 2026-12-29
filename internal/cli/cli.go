@@ -15,24 +15,31 @@ import (
 var Version = "dev"
 
 const (
-	defaultInterval = 5 * time.Minute
-	minInterval     = 5 * time.Minute
-	defaultTimeout  = 2 * time.Minute
+	defaultTimeout = 2 * time.Minute
+	// oldInterval is the interval that earlier versions wrote into the service
+	// when none was given.
+	oldInterval = 5 * time.Minute
 )
+
+const intervalIgnored = "--interval and BATON_INTERVAL are deprecated and ignored; baton chooses the time between two queries itself"
 
 type (
 	daemonParams struct {
-		Home     string        `config:"home"`
-		Claude   string        `config:"claude"`
-		Timeout  time.Duration `config:"timeout"`
+		Home    string        `config:"home"`
+		Claude  string        `config:"claude"`
+		Timeout time.Duration `config:"timeout"`
+		// Interval is accepted and ignored, because the definitions of services
+		// installed by earlier versions contain it.
 		Interval time.Duration `config:"interval"`
 		JSON     bool          `config:"json"`
 		LogFile  string        `config:"log-file"`
 	}
 	installParams struct {
-		Home     string        `config:"home"`
-		Claude   string        `config:"claude"`
-		Timeout  time.Duration `config:"timeout"`
+		Home    string        `config:"home"`
+		Claude  string        `config:"claude"`
+		Timeout time.Duration `config:"timeout"`
+		// Interval is accepted and ignored, because the definitions of services
+		// installed by earlier versions contain it.
 		Interval time.Duration `config:"interval"`
 		JSON     bool          `config:"json"`
 	}
@@ -125,7 +132,7 @@ func items(keys ...string) map[string]config.Item {
 		"home":       withEnv("home", "BATON_HOME", "DIR", "data directory, ~/.baton when not given"),
 		"claude":     withEnv("claude", "BATON_CLAUDE", "PATH", "name or path of the claude program"),
 		"timeout":    withEnv("timeout", "BATON_TIMEOUT", "DURATION", "longest time one query may take"),
-		"interval":   withEnv("interval", "BATON_INTERVAL", "DURATION", "time between two queries of an account, at least 5m; the account in use is queried every 1 to 5 minutes"),
+		"interval":   withEnv("interval", "BATON_INTERVAL", "DURATION", "deprecated and ignored: baton chooses the time between two queries itself"),
 		"log-file":   flagOnly("log-file", "PATH", "write the log to this file, which is rotated, instead of standard error"),
 		"group":      flagOnly("group", "NAME", "group of accounts that baton switches between; it never leaves one by itself"),
 		"switching":  flagOnly("switching", "MODE", "auto takes part in switching, reserve only when no auto account has quota left, off never"),
@@ -180,7 +187,7 @@ func (p *program) app(args []string) *config.App {
 
 	p.command(root, "daemon", p.daemon, config.ClientSpec{
 		Short:  "run in the foreground and query every account on a schedule",
-		Params: daemonParams{Claude: "claude", Timeout: defaultTimeout, Interval: defaultInterval},
+		Params: daemonParams{Claude: "claude", Timeout: defaultTimeout},
 		Items:  items("home", "claude", "timeout", "interval", "log-file", "json"),
 	})
 	service := root.Sub("service")

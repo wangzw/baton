@@ -225,6 +225,9 @@ func (h Home) Run(ctx context.Context, output Log, action func(context.Context, 
 		if err != nil {
 			return err
 		}
+		if ctx, err = log.ContextFor(ctx, reg, "baton"); err != nil {
+			return err
+		}
 		actionErr = action(ctx, account.NewStore(database))
 		return nil
 	})

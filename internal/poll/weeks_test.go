@@ -19,8 +19,7 @@ const (
 )
 
 // world is a service whose accounts sessions use up, watched the way the daemon
-// watches it: each minute the queries that are due, then a decision. The
-// account in use is queried at its pace and the others every 5 minutes.
+// watches it: each minute the queries that are due, then a decision.
 type world struct {
 	accounts []account.Account
 	group    string
@@ -46,8 +45,8 @@ type world struct {
 type outcome struct {
 	days                float64
 	changes, mostInHour int
-	// queries are those of the account in use.
-	queries int
+	// queries are those of the account in use, and others those of the rest.
+	queries, others int
 	// stops are the times the sessions ran out of quota, and stalled the minutes
 	// they were without. Needless stops had another account with at least 5 and 2
 	// points of room below its limits, and lesser ones with at least 1 and 1.
@@ -133,6 +132,23 @@ func (w *world) query(i, minute int) {
 		AccountID: a.ID, TakenAt: at(minute).Unix(), InUse: i == w.active,
 		FiveHourUsed: &five, FiveHourResetsAt: &fiveReset, SevenDayUsed: &seven, SevenDayResetsAt: &sevenReset,
 	})
+}
+
+// passTime updates the rates of the sessions for readings that became too old.
+// What the use of the week says changes too little between two readings to be
+// worth the time of measuring it each minute.
+func (w *world) passTime(now time.Time) {
+	since := now.Add(-steadyWindow - longestGap).Unix()
+	latest := make([][]account.Reading, len(w.readings))
+	for i, taken := range w.readings {
+		from := len(taken)
+		for from > 0 && taken[from-1].TakenAt >= since {
+			from--
+		}
+		latest[i] = taken[from:]
+	}
+	u := measure(latest, 0, now)
+	w.use.fiveHour, w.use.sevenDay, w.use.steady = u.fiveHour, u.fiveHour*w.use.ratio, u.steady
 }
 
 // comesBack is how many times a day the service gives an account quota back at
@@ -228,20 +244,24 @@ func (w *world) run(demand []float64, from int) outcome {
 		}
 
 		fresh := false
-		sooner := pace(w.accounts[w.active], w.use, now)
-		followed := len(candidates(without(w.accounts, w.accounts[w.active].Dir), w.group, true, now)) > 0
+		w.passTime(now)
+		taken := make(map[int64][]account.Reading, len(w.accounts))
+		for i, a := range w.accounts {
+			taken[a.ID] = w.readings[i]
+		}
+		paces := schedule(w.accounts, taken, w.accounts[w.active].Dir, w.group, w.use, now)
 		for i := range w.accounts {
-			interval, early := 5*time.Minute, time.Duration(0)
-			if watched := followed && i == w.active; watched {
-				interval, early = sooner, tick/2
-			}
-			if !due(w.accounts[i], interval, now.Add(early)) {
+			if !due(w.accounts[i], paces[w.accounts[i].ID], now.Add(early)) {
 				continue
 			}
 			w.query(i, minute)
 			fresh = true
-			if i == w.active && minute >= from {
+			switch {
+			case minute < from:
+			case i == w.active:
 				out.queries++
+			default:
+				out.others++
 			}
 		}
 		if fresh {
@@ -338,7 +358,7 @@ func TestWeeksOfUse(t *testing.T) {
 		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 25, 0},
 		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 4, 4, 0, 32, 0},
 		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 2, 4, 400, 10, 90},
-		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6}, 8, 7, 6.4, 25, 0},
+		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 8, 7, 6.4, 25, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -362,13 +382,14 @@ func TestWeeksOfUse(t *testing.T) {
 			lowest, apart := 100.0, 0.0
 			for _, got := range results {
 				total.days, total.changes, total.queries = total.days+got.days, total.changes+got.changes, total.queries+got.queries
+				total.others += got.others
 				total.stops, total.needless, total.lesser, total.stalled = total.stops+got.stops, total.needless+got.needless, total.lesser+got.lesser, total.stalled+got.stalled
 				total.mostInHour = max(total.mostInHour, got.mostInHour)
 				lowest, apart = min(lowest, slices.Min(got.used)), max(apart, slices.Max(got.used)-slices.Min(got.used))
 			}
 			perDay, stalled := float64(total.changes)/total.days, float64(total.stalled)/total.days
-			t.Logf("%.2f changes a day, %d in one hour; %d stops, of which %d and %d with room elsewhere, %.1f minutes a day without quota; 7 days used %.0f at least and %.0f apart; %.0f queries of the account in use a day",
-				perDay, total.mostInHour, total.stops, total.needless, total.lesser, stalled, lowest, apart, float64(total.queries)/total.days)
+			t.Logf("%.2f changes a day, %d in one hour; %d stops, of which %d and %d with room elsewhere, %.1f minutes a day without quota; 7 days used %.0f at least and %.0f apart; %.0f queries of the account in use and %.0f of the others a day",
+				perDay, total.mostInHour, total.stops, total.needless, total.lesser, stalled, lowest, apart, float64(total.queries)/total.days, float64(total.others)/total.days)
 			if (total.needless+total.lesser)*10 > total.stops {
 				t.Errorf("of %d stops, %d had 5 points of room elsewhere and %d had 1", total.stops, total.needless, total.lesser)
 			}
@@ -386,23 +407,25 @@ func TestWeeksOfUse(t *testing.T) {
 }
 
 // TestSuddenBursts checks that a burst of many sessions does not run the account
-// in use out of quota while another has room: also when a person chose it, when
+// in use out of quota while another has room: also after no use at all, when a
+// person chose it, when
 // the other is a reserve, when its 5 hours reset during the burst, and when
 // some queries fail.
 func TestSuddenBursts(t *testing.T) {
 	const trials = 300
 	for name, test := range map[string]struct {
-		pinned, reserve, nearReset bool
-		failing                    float64
+		pinned, reserve, nearReset, idle bool
+		failing                          float64
 		// most is the most trials that may end with a needless stop.
 		most int
 	}{
-		"plain":               {false, false, false, 0, 0},
-		"chosen by a person":  {true, false, false, 0, 0},
-		"followed by reserve": {false, true, false, 0, 0},
-		"reset in the burst":  {false, false, true, 0, trials / 60},
-		"one query in 50 bad": {false, false, false, 0.02, trials / 60},
-		"one query in 10 bad": {false, false, false, 0.10, trials / 15},
+		"plain":               {false, false, false, false, 0, 0},
+		"after no use":        {false, false, false, true, 0, 0},
+		"chosen by a person":  {true, false, false, false, 0, 0},
+		"followed by reserve": {false, true, false, false, 0, 0},
+		"reset in the burst":  {false, false, true, false, 0, trials / 60},
+		"one query in 50 bad": {false, false, false, false, 0.02, trials / 60},
+		"one query in 10 bad": {false, false, false, false, 0.10, trials / 15},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -422,6 +445,9 @@ func TestSuddenBursts(t *testing.T) {
 				}
 				w.seven[0], w.seven[1] = 30, 30
 				calm, burst := (5+25*random.Float64())/60, (150+250*random.Float64())/60
+				if test.idle {
+					calm = 0
+				}
 				demand := slices.Concat(slices.Repeat([]float64{calm}, 30), slices.Repeat([]float64{burst}, 20), slices.Repeat([]float64{calm}, 10))
 				if w.run(demand, 0).needless > 0 {
 					needless++

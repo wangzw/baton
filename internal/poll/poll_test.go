@@ -110,29 +110,39 @@ func TestAQueryAcrossAJumpOfTheClockFails(t *testing.T) {
 	})
 }
 
-func TestRunDueFollowsTheInterval(t *testing.T) {
+// TestRunDueFollowsTheUse checks that an account is queried every 10 minutes
+// while nothing uses it, soon after it was used fast, and rarely again later.
+func TestRunDueFollowsTheUse(t *testing.T) {
 	var queried []string
+	used := map[string]float64{"token-a": 50, "token-b": 50}
 	q := func(_ context.Context, token string) (quota.Result, error) {
 		queried = append(queried, token)
-		return result(50), nil
+		return result(used[token]), nil
 	}
 	with(t, q, []string{"a", "b"}, func(ctx context.Context, p *Poller, now *clockAt) {
 		for _, step := range []struct {
-			at   int64
-			want int
-		}{{1000 + 1799, 0}, {1000 + 1800, 2}, {1000 + 1860, 2}, {1000 + 3600, 4}} {
-			now.at.Store(step.at)
-			if err := p.RunDue(ctx, 30*time.Minute); err != nil {
+			minute int64
+			// a is what the first account has used by then.
+			a    float64
+			want string
+		}{
+			// It takes two queries to tell that nothing uses the accounts.
+			{4, 50, ""}, {5, 50, "a b"}, {10, 50, "a b"}, {19, 50, ""}, {20, 75, "a b"},
+			// 25 points in 10 minutes make 2 minutes for 5 points.
+			{21, 75, ""}, {22, 75, "a"}, {24, 75, "a"}, {30, 75, "a b"}, {40, 75, "a b"},
+			// The use is more than 20 minutes ago.
+			{42, 75, ""}, {49, 75, ""}, {50, 75, "a b"},
+		} {
+			now.at.Store(1000 + 60*step.minute)
+			queried, used["token-a"] = nil, step.a
+			if err := p.RunDue(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if len(queried) != step.want {
-				t.Fatalf("at %d: queried %v, want %d queries", step.at, queried, step.want)
+			if got := strings.ReplaceAll(strings.Join(queried, " "), "token-", ""); got != step.want {
+				t.Fatalf("minute %d: queried %q, want %q", step.minute, got, step.want)
 			}
 		}
-		if queried[0] != "token-a" || queried[1] != "token-b" {
-			t.Errorf("tokens = %v", queried)
-		}
-		if a := get(t, ctx, p, "a"); *a.FiveHourUsed != 50 || a.FetchedAt != 4600 {
+		if a := get(t, ctx, p, "a"); *a.FiveHourUsed != 75 || a.FetchedAt != 4000 {
 			t.Errorf("stored %v at %d", *a.FiveHourUsed, a.FetchedAt)
 		}
 	})
@@ -141,25 +151,25 @@ func TestRunDueFollowsTheInterval(t *testing.T) {
 func TestAFailureKeepsTheQuotaAndBacksOff(t *testing.T) {
 	calls := 0
 	q := func(_ context.Context, token string) (quota.Result, error) {
-		calls++
 		if token == "token-a" {
+			calls++
 			return quota.Result{}, errors.New("broken")
 		}
 		return result(2), nil
 	}
 	with(t, q, []string{"a", "b"}, func(ctx context.Context, p *Poller, now *clockAt) {
 		now.at.Store(2800)
-		_ = p.RunDue(ctx, 30*time.Minute)
+		_ = p.RunDue(ctx)
 		a := get(t, ctx, p, "a")
-		if calls != 2 || a.Status != account.StatusError || a.LastError != "broken" || *a.FiveHourUsed != 1 || a.FetchedAt != 1000 {
+		if calls != 1 || a.Status != account.StatusError || a.LastError != "broken" || *a.FiveHourUsed != 1 || a.FetchedAt != 1000 {
 			t.Fatalf("calls %d, account %+v", calls, a)
 		}
 		for _, step := range []struct {
 			after int64
 			want  int
-		}{{299, 2}, {300, 3}, {300 + 599, 3}, {300 + 600, 4}} {
+		}{{240, 1}, {300, 2}, {300 + 540, 2}, {300 + 600, 3}} {
 			now.at.Store(2800 + step.after)
-			_ = p.RunDue(ctx, 30*time.Minute)
+			_ = p.RunDue(ctx)
 			if calls != step.want {
 				t.Fatalf("%d s after the failure: %d calls, want %d", step.after, calls, step.want)
 			}
@@ -176,7 +186,7 @@ func TestARejectedTokenStopsTheSchedule(t *testing.T) {
 	with(t, q, []string{"a"}, func(ctx context.Context, p *Poller, now *clockAt) {
 		for _, at := range []int64{10000, 1000000} {
 			now.at.Store(at)
-			_ = p.RunDue(ctx, 30*time.Minute)
+			_ = p.RunDue(ctx)
 		}
 		if a := get(t, ctx, p, "a"); calls != 1 || a.Status != account.StatusLoginRequired {
 			t.Errorf("calls %d, status %s", calls, a.Status)
@@ -207,7 +217,7 @@ func TestConcurrentRefreshesShareOneQuery(t *testing.T) {
 		<-entered
 		group.Go(refresh)
 		// The schedule skips an account that is being queried.
-		if err := p.RunDue(ctx, time.Hour); err != nil {
+		if err := p.RunDue(ctx); err != nil {
 			t.Error(err)
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -251,6 +261,7 @@ func TestACancelledQueryIsNotAFailure(t *testing.T) {
 	})
 }
 
+// TestRetriesGetRarer checks the waits after failures in a row.
 func TestRetriesGetRarer(t *testing.T) {
 	for _, test := range []struct {
 		interval time.Duration
@@ -258,16 +269,27 @@ func TestRetriesGetRarer(t *testing.T) {
 	}{
 		{time.Minute, []int64{1, 2, 4, 8, 16, 30, 30}},
 		{5 * time.Minute, []int64{5, 10, 20, 30, 30}},
-		{30 * time.Minute, []int64{5, 10, 20, 30, 30}},
-		{2 * time.Hour, []int64{5, 10, 20, 40, 80, 120, 120}},
+		{10 * time.Minute, []int64{5, 10, 20, 30, 30}},
 	} {
+		a := account.Account{Status: account.StatusError, FetchedAt: 1000, AttemptedAt: 1000 + int64(test.interval.Seconds())}
 		for i, minutes := range test.want {
-			a := account.Account{Status: account.StatusError, Failures: i + 1, AttemptedAt: 1000}
-			at := time.Unix(1000+minutes*60, 0)
+			a.Failures = i + 1
+			at := time.Unix(a.AttemptedAt+minutes*60, 0)
 			if due(a, test.interval, at.Add(-time.Second)) || !due(a, test.interval, at) {
 				t.Errorf("interval %s, failure %d: the retry is not after %d minutes", test.interval, i+1, minutes)
 			}
+			a.AttemptedAt = at.Unix()
 		}
+	}
+}
+
+// TestARetryDoesNotWaitLongerThanTheFailuresLasted checks the wait of an
+// account whose interval became longer while its queries failed.
+func TestARetryDoesNotWaitLongerThanTheFailuresLasted(t *testing.T) {
+	a := account.Account{Status: account.StatusError, Failures: 5, FetchedAt: 1000, AttemptedAt: 1000 + 16*60}
+	at := time.Unix(a.AttemptedAt+16*60, 0)
+	if due(a, 10*time.Minute, at.Add(-time.Second)) || !due(a, 10*time.Minute, at) {
+		t.Error("the retry is not 16 minutes after failures that lasted 16 minutes")
 	}
 }
 
@@ -296,7 +318,7 @@ func TestReadingsFollowTheAccount(t *testing.T) {
 			want int
 		}{{2800, 1}, {6400, 2}, {2800 + kept, 3}, {2800 + kept + 3600, 3}} {
 			now.at.Store(step.at)
-			if err := p.RunDue(ctx, 30*time.Minute); err != nil {
+			if err := p.RunDue(ctx); err != nil {
 				t.Fatal(err)
 			}
 			if a, b := count("a"), count("b"); a != step.want || b != step.want {
@@ -346,11 +368,11 @@ func TestTheAccountInUseIsWatched(t *testing.T) {
 		}
 		round := func(after int64) {
 			now.at.Add(after)
-			if err := p.RunDue(ctx, 5*time.Minute); err != nil {
+			if err := p.RunDue(ctx); err != nil {
 				t.Fatal(err)
 			}
 		}
-		round(300)
+		round(600)
 		used["dir-a"] = 80
 		round(300)
 		// 4 points a minute and 10 points left make two and a half minutes. The
@@ -393,7 +415,7 @@ func TestAFailedQueryOfTheAccountInUseIsRepeatedSoon(t *testing.T) {
 			want  int
 		}{{120, 1}, {120, 2}, {120, 2}, {120, 3}} {
 			now.at.Add(step.after)
-			_ = p.RunDue(ctx, 5*time.Minute)
+			_ = p.RunDue(ctx)
 			if queries != step.want {
 				t.Fatalf("at %d: %d queries of the account in use, want %d", now.at.Load(), queries, step.want)
 			}
@@ -402,7 +424,7 @@ func TestAFailedQueryOfTheAccountInUseIsRepeatedSoon(t *testing.T) {
 }
 
 // TestAnAccountThatNoneCanFollowIsNotWatched checks that the account in use is
-// queried like the others while no account could take over from it.
+// queried no sooner for having little room while no account could take over.
 func TestAnAccountThatNoneCanFollowIsNotWatched(t *testing.T) {
 	queries := 0
 	signedIn(t, nil, 70, 95, func(ctx context.Context, p *Poller, _ *memory, now *clockAt) {
@@ -416,9 +438,9 @@ func TestAnAccountThatNoneCanFollowIsNotWatched(t *testing.T) {
 		for _, step := range []struct {
 			after int64
 			want  int
-		}{{300, 0}, {1500, 2}} {
+		}{{240, 0}, {60, 2}, {300, 4}, {300, 5}} {
 			now.at.Add(step.after)
-			if err := p.RunDue(ctx, 30*time.Minute); err != nil {
+			if err := p.RunDue(ctx); err != nil {
 				t.Fatal(err)
 			}
 			if queries != step.want {
@@ -450,9 +472,9 @@ func TestTheAccountInUseIsDecidedOnFirst(t *testing.T) {
 		if err := p.Enable(ctx, ""); err != nil || p.ActiveDir() != "dir-b" {
 			t.Fatalf("Enable: %v, %s", err, p.ActiveDir())
 		}
-		now.at.Add(300)
+		now.at.Add(600)
 		done := make(chan error)
-		go func() { done <- p.Round(ctx, 5*time.Minute) }()
+		go func() { done <- p.Round(ctx) }()
 		<-entered
 		if active := p.ActiveDir(); active != "dir-c" {
 			t.Errorf("while another account is queried, the one in use is %s, want dir-c", active)
