@@ -183,7 +183,8 @@ func (p *Poller) ask(ctx context.Context, a account.Account) (quota.Result, erro
 // due reports whether the schedule asks for a query at now. After a failure the
 // wait begins at interval, or at firstBackoff when that is shorter, and doubles
 // with every further failure up to longestBackoff, but is not longer than the
-// failures have lasted.
+// failures have lasted. An attempt in the future means that the clock was set
+// back.
 func due(a account.Account, interval time.Duration, now time.Time) bool {
 	wait, attempted := interval, time.Unix(a.AttemptedAt, 0)
 	switch a.Status {
@@ -194,7 +195,7 @@ func due(a account.Account, interval time.Duration, now time.Time) bool {
 		lasted := attempted.Sub(time.Unix(a.FetchedAt, 0))
 		wait = min(first<<min(max(a.Failures-1, 0), 10), longestBackoff, max(first, lasted))
 	}
-	return !now.Before(attempted.Add(wait))
+	return attempted.After(now) || !now.Before(attempted.Add(wait))
 }
 
 // paces returns the Dir of the account in use, which is empty when there is

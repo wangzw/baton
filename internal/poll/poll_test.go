@@ -293,6 +293,16 @@ func TestARetryDoesNotWaitLongerThanTheFailuresLasted(t *testing.T) {
 	}
 }
 
+// TestAnAttemptInTheFutureIsDue checks that a clock which was ahead and set
+// back does not stop the queries.
+func TestAnAttemptInTheFutureIsDue(t *testing.T) {
+	for _, status := range []account.Status{account.StatusOK, account.StatusError} {
+		if !due(account.Account{Status: status, Failures: 1, AttemptedAt: 1000 + 8*3600}, 10*time.Minute, time.Unix(1000, 0)) {
+			t.Errorf("status %s: not due after the clock was set back", status)
+		}
+	}
+}
+
 // TestReadingsFollowTheAccount checks that every successful query leaves a
 // reading, that old readings are dropped, and that they go when the account or
 // its sign-in does.
