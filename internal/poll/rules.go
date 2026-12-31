@@ -31,6 +31,20 @@ const (
 	// are accepted.
 	sevenDayStep, fiveHourStep = 20.0, 40.0
 	restBetween                = 15 * time.Minute
+	// aDaySooner is how many points of the 7 days a reset that is a day sooner
+	// is worth: one sevenDayStep, so a day is what makes a change worth while.
+	aDaySooner = 20.0
+	// busyShare is how many days' even share of the use of the last week a reset
+	// that is a day sooner is worth, where that is more than aDaySooner: the more
+	// of the quota is used, the more the time to the reset decides.
+	busyShare = 3.0
+	// leastRoom is how much of its 7 days an account must still be able to give
+	// to be taken up for their balance.
+	leastRoom = 10.0
+	// relieveWithin is how far ahead an account is seen to run dry in its 5
+	// hours: early enough to change before it is tight, and not because of a
+	// lack that a pause of the sessions may still avert.
+	relieveWithin = 2 * time.Hour
 
 	// The rate of the sessions is the fastest one between two readings that are
 	// at most longestGap apart, which allows for one failed query, and at most
@@ -66,7 +80,7 @@ const (
 	sameWindow = time.Minute
 )
 
-// use is what the readings say about how the sessions used the accounts lately,
+// use is what the readings say about the use of the accounts lately. Rates are
 // in percentage points a minute.
 type use struct {
 	// fiveHour and sevenDay are the rate of the sessions on the account in use.
@@ -76,8 +90,11 @@ type use struct {
 	// ratio is how many points of the 7 days a point of the 5 hours costs.
 	ratio float64
 	// fair is what one account gets of the 7 days when the use of the last week
-	// is shared evenly.
+	// is shared evenly, and at most all of them in a week.
 	fair float64
+	// lately is how many points of the 7 days of each account, by its ID, were
+	// used in the last 7 days, whoever used them.
+	lately map[int64]float64
 }
 
 // atLeast is the use with a rate of the sessions that is not below rate.
@@ -107,10 +124,11 @@ func byAccount(readings []account.Reading) [][]account.Reading {
 // whatever account they had, since they were first watched, and members is the
 // number of accounts that share it.
 func measure(readings [][]account.Reading, members int, now time.Time) use {
-	var u use
-	var fiveHour, sevenDay, shared, lately float64
+	u := use{lately: make(map[int64]float64, len(readings))}
+	var fiveHour, sevenDay, shared, lastHour float64
 	first := now
 	for _, taken := range readings {
+		usedLately := 0.0
 		for i, q := range taken {
 			at := time.Unix(q.TakenAt, 0)
 			if at.After(now) {
@@ -121,11 +139,15 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 				first = at
 			}
 			if i == 0 {
+				usedLately = shown(q, now)
 				continue
 			}
 			p := taken[i-1]
 			five := grown(p.FiveHourUsed, p.FiveHourResetsAt, q.FiveHourUsed, q.FiveHourResetsAt)
 			seven := grown(p.SevenDayUsed, p.SevenDayResetsAt, q.SevenDayUsed, q.SevenDayResetsAt)
+			if now.Sub(at) <= sevenDays {
+				usedLately += seven
+			}
 			gap := time.Duration(q.TakenAt-p.TakenAt) * time.Second
 			// Between two readings that are far apart, others may have used the
 			// account, unless the sessions had it at both.
@@ -141,8 +163,11 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 				u.fiveHour = max(u.fiveHour, five/max(gap, fastestPace).Minutes())
 			}
 			if now.Sub(at) <= steadyWindow {
-				lately += five
+				lastHour += five
 			}
+		}
+		if len(taken) > 0 {
+			u.lately[taken[0].AccountID] += usedLately
 		}
 	}
 	u.ratio = usualRatio
@@ -150,12 +175,28 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 		u.ratio = sevenDay / fiveHour
 	}
 	u.sevenDay = u.fiveHour * u.ratio
-	u.steady = lately / steadyWindow.Minutes()
+	u.steady = lastHour / steadyWindow.Minutes()
 	if members > 0 {
 		span := min(max(now.Sub(first), 24*time.Hour), sevenDays)
-		u.fair = shared / span.Minutes() / float64(members)
+		u.fair = min(shared/span.Minutes()/float64(members), 100/sevenDays.Minutes())
 	}
 	return u
+}
+
+// shown is how much of what a reading shows as used of the 7 days was used in
+// the last 7 days, if it was used evenly since the window began.
+func shown(q account.Reading, now time.Time) float64 {
+	if q.SevenDayUsed == nil || q.SevenDayResetsAt == nil {
+		return 0
+	}
+	began, since := *q.SevenDayResetsAt-int64(sevenDays.Seconds()), now.Add(-sevenDays).Unix()
+	switch {
+	case since <= began:
+		return *q.SevenDayUsed
+	case q.TakenAt <= since:
+		return 0
+	}
+	return *q.SevenDayUsed * float64(q.TakenAt-since) / float64(q.TakenAt-began)
 }
 
 // grown is how much of a window was used between two readings of it. When it
@@ -315,33 +356,35 @@ func lasts(a account.Account, u use, now time.Time) time.Duration {
 	return left
 }
 
-// expected is the quota of the 7 days that the account is expected to have left
-// at its reset when it gets its fair share of the use until then. With little
-// use that is mostly the room, so the accounts are used evenly. With much use
-// the time to the reset decides, so the quota that lapses first is used first.
-// Of an account that is not in use, room that cannot be used before its reset
-// does not count.
-func expected(a account.Account, u use, inUse bool, now time.Time) float64 {
+// turn is how much it is an account's turn to have its 7 days used, in points
+// of them: its room, less what the time until its reset is worth, less what was
+// used of it in the last 7 days. Of an account that is not in use, room that
+// cannot be used before its reset does not count.
+func turn(a account.Account, u use, inUse bool, now time.Time) float64 {
 	seven := sevenDayOf(a, now)
 	room := seven.room
+	// The readings may miss use that the window shows.
+	lately := max(u.lately[a.ID], a.Settings.SevenDayLimit-room)
 	if !inUse {
 		room = min(room, mostSevenDay*seven.left.Minutes())
 	}
-	return room - u.fair*seven.left.Minutes()
+	sooner := max(aDaySooner/(24*60), busyShare*u.fair)
+	return room - sooner*seven.left.Minutes() - lately
 }
 
-// lacking is the quota of the 5 hours that the account would lack before its
-// reset if it served the sessions alone at their steady rate. It is 0 for every
-// account that can go on, so an account is relieved only when it would run dry.
+// lacking is the quota of the 5 hours that the account would lack within
+// relieveWithin, or before its reset if that is sooner, if it served the
+// sessions alone at their steady rate. It is 0 for every account that can go
+// on, so an account is relieved only when it would run dry.
 func lacking(a account.Account, u use, now time.Time) float64 {
 	five := fiveHourOf(a, now)
-	return max(u.steady*five.left.Minutes()-five.room, 0)
+	return max(u.steady*min(five.left, relieveWithin).Minutes()-five.room, 0)
 }
 
 // merit orders the accounts that may follow: the higher, the better to use now.
 // Both parts are in units of what is worth a change for balance.
 func merit(a account.Account, u use, now time.Time) float64 {
-	return expected(a, u, false, now)/sevenDayStep - lacking(a, u, now)/fiveHourStep
+	return turn(a, u, false, now)/sevenDayStep - lacking(a, u, now)/fiveHourStep
 }
 
 func eligible(a account.Account, group string, now time.Time) bool {
@@ -508,8 +551,12 @@ func decide(s situation) (account.Account, string) {
 		}
 	case rested >= 0 && rested < restBetween:
 	default:
-		// Quota that the account in use will not have left is no gain for the other.
-		gained := (max(expected(target, s.use, false, s.now), 0) - max(expected(a, s.use, true, s.now), 0)) / sevenDayStep
+		gained := (turn(target, s.use, false, s.now) - turn(a, s.use, true, s.now)) / sevenDayStep
+		// No other account is tried in its place: trying one would leave more
+		// requests unserved when quota runs short.
+		if t := sevenDayOf(target, s.now); min(t.room, mostSevenDay*t.left.Minutes()) < leastRoom {
+			gained = min(gained, 0)
+		}
 		relieved := (lacking(a, s.use, s.now) - lacking(target, s.use, s.now)) / fiveHourStep
 		switch {
 		case gained+relieved < 1:

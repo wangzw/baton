@@ -57,6 +57,10 @@ type outcome struct {
 	// used is the mean of what each account had used when its 7 days reset.
 	used    []float64
 	visited []bool
+	// lapsed is the quota of the 7 days that accounts had left below their limit
+	// at their reset and that could have taken use of the sessions which went to
+	// an account that resets later.
+	lapsed float64
 }
 
 func at(minute int) time.Time { return start.Add(time.Duration(minute) * time.Minute) }
@@ -109,6 +113,26 @@ func (w *world) roomFor(serving int, five, seven float64) bool {
 		}
 	}
 	return false
+}
+
+// sooner returns the account that baton may use by itself whose 7 days reset
+// first, at least an hour before those of the one the sessions use, and which
+// had room for that use on top of five and seven, or -1. five and seven are
+// what each account could have taken before, in points of the 5 hours.
+func (w *world) sooner(serving int, given float64, five, seven []float64) int {
+	first := -1
+	for i, a := range w.accounts {
+		s := a.Settings
+		if i == serving || s.Group != w.group || s.Switching != account.SwitchingAuto || w.sevenEnd[i] == 0 {
+			continue
+		}
+		before := w.sevenEnd[serving] == 0 || w.sevenEnd[i]+60 <= w.sevenEnd[serving]
+		fits := w.five[i]+five[i]+given <= s.FiveHourLimit && w.seven[i]+(seven[i]+given)*w.perFive <= s.SevenDayLimit
+		if before && fits && (first < 0 || w.sevenEnd[i] < w.sevenEnd[first]) {
+			first = i
+		}
+	}
+	return first
 }
 
 // query is one query of the account, which ends five seconds into the minute.
@@ -193,6 +217,10 @@ func (w *world) run(demand []float64, from int) outcome {
 		days: float64(len(demand)-from) / 1440, used: make([]float64, len(w.accounts)), visited: make([]bool, len(w.accounts)),
 	}
 	resets := make([]float64, len(w.accounts))
+	// What each account could have taken of the use of the sessions that went to
+	// an account whose 7 days reset later: in its 5 hours and in its 7 days so
+	// far, in points of the 5 hours.
+	couldFive, couldSeven := make([]float64, len(w.accounts)), make([]float64, len(w.accounts))
 	defer func() {
 		for i := range out.used {
 			out.used[i] /= max(resets[i], 1)
@@ -205,17 +233,27 @@ func (w *world) run(demand []float64, from int) outcome {
 		now := at(minute)
 		for i := range w.accounts {
 			if w.fiveEnd[i] != 0 && minute >= w.fiveEnd[i] {
-				w.five[i], w.fiveEnd[i] = 0, 0
+				w.five[i], w.fiveEnd[i], couldFive[i] = 0, 0, 0
 			}
 			if w.sevenEnd[i] != 0 && minute >= w.sevenEnd[i] {
 				if minute >= from {
 					out.used[i], resets[i] = out.used[i]+w.seven[i], resets[i]+1
+					out.lapsed += min(max(w.accounts[i].Settings.SevenDayLimit-w.seven[i], 0), couldSeven[i]*w.perFive)
 				}
-				w.seven[i], w.sevenEnd[i] = 0, 0
+				w.seven[i], w.sevenEnd[i], couldSeven[i] = 0, 0, 0
 			}
 		}
 		if w.unannounced != nil {
+			fiveEnd, sevenEnd := slices.Clone(w.fiveEnd), slices.Clone(w.sevenEnd)
 			w.unannounced(minute)
+			for i := range w.accounts {
+				if w.fiveEnd[i] != fiveEnd[i] {
+					couldFive[i] = 0
+				}
+				if w.sevenEnd[i] != sevenEnd[i] {
+					couldSeven[i] = 0
+				}
+			}
 		}
 		if follow >= 0 && minute >= follow {
 			serving, follow = w.active, -1
@@ -223,6 +261,9 @@ func (w *world) run(demand []float64, from int) outcome {
 		out.visited[serving] = true
 		if given := min(asked, w.left(serving)); asked > 0 {
 			if given > 0 {
+				if i := w.sooner(serving, given, couldFive, couldSeven); i >= 0 {
+					couldFive[i], couldSeven[i] = couldFive[i]+given, couldSeven[i]+given
+				}
 				w.spend(serving, minute, given)
 			}
 			if short := given < asked; short && minute >= from {
@@ -332,10 +373,11 @@ func alike(n int) []account.Settings {
 	return slices.Repeat([]account.Settings{account.DefaultSettings()}, n)
 }
 
-// TestWeeksOfUse checks over simulated weeks that the accounts are used evenly
-// while there is quota to spare, that the sessions do not run out while another
-// account has room, also when the 5 hours or the 7 days are too few for them,
-// and that the account in use does not change often.
+// TestWeeksOfUse checks over simulated weeks that the accounts are not far
+// apart in what they have used at their resets while there is quota to spare,
+// that the sessions do not run out while another account has room, also when
+// the 5 hours or the 7 days are too few for them, and that the account in use
+// does not change often.
 func TestWeeksOfUse(t *testing.T) {
 	const warmUp = 7 * 1440
 	for name, test := range map[string]struct {
@@ -355,10 +397,10 @@ func TestWeeksOfUse(t *testing.T) {
 		apart   float64
 		atLeast float64
 	}{
-		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 25, 0},
+		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 40, 0},
 		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 4, 4, 0, 32, 0},
 		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 2, 4, 400, 10, 90},
-		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 8, 7, 6.4, 25, 0},
+		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 8, 7, 8.5, 25, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -403,6 +445,36 @@ func TestWeeksOfUse(t *testing.T) {
 				t.Errorf("the accounts used at least %.0f of their 7 days and up to %.0f apart, want at least %.0f and at most %.0f apart", lowest, apart, test.atLeast, test.apart)
 			}
 		})
+	}
+}
+
+// TestQuotaThatLapsesFirstIsUsedFirst checks over simulated weeks, in which the
+// sessions use 30% of the quota of nine accounts and five of them reset within
+// a day, that the quota which lapses although it could have taken use that
+// went to an account that resets later stays within a bound.
+func TestQuotaThatLapsesFirstIsUsedFirst(t *testing.T) {
+	const warmUp, days, accounts = 7 * 1440, 14, 9
+	// The minutes of the week at which the 7 days of the accounts reset.
+	ends := []int{5820, 5940, 6300, 6660, 7080, 8640, 120, 1620, 1860}
+	seeds := []uint64{1, 2, 3, 4}
+	results := make([]outcome, len(seeds))
+	var runs sync.WaitGroup
+	for i, seed := range seeds {
+		runs.Go(func() {
+			w := newWorld(account.DefaultGroup, alike(accounts), ends)
+			// The quota of the 7 days below the limit is 380 points of the 5 hours.
+			results[i] = w.run(work(seed, days, 0.3*380*accounts/811), warmUp)
+		})
+	}
+	runs.Wait()
+	lapsed, weeks := 0.0, 0.0
+	for _, got := range results {
+		lapsed, weeks = lapsed+got.lapsed, weeks+got.days/7
+	}
+	perWeek := lapsed / accounts / weeks
+	t.Logf("%.1f points of the 7 days of an account lapsed a week that could have taken use which went to an account that resets later", perWeek)
+	if perWeek > 21 {
+		t.Errorf("%.1f points of the 7 days of an account lapsed a week that could have taken use which went to an account that resets later, want at most 21", perWeek)
 	}
 }
 
