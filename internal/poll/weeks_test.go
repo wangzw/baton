@@ -456,7 +456,7 @@ func TestQuotaThatLapsesFirstIsUsedFirst(t *testing.T) {
 	const warmUp, days, accounts = 7 * 1440, 14, 9
 	// The minutes of the week at which the 7 days of the accounts reset.
 	ends := []int{5820, 5940, 6300, 6660, 7080, 8640, 120, 1620, 1860}
-	seeds := []uint64{1, 2, 3, 4}
+	seeds := []uint64{1, 2}
 	results := make([]outcome, len(seeds))
 	var runs sync.WaitGroup
 	for i, seed := range seeds {

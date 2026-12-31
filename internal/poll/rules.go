@@ -127,6 +127,8 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 	u := use{lately: make(map[int64]float64, len(readings))}
 	var fiveHour, sevenDay, shared, lastHour float64
 	first := now
+	// A reading counts for a span of time when it was not taken before these.
+	weekAgo, rateFrom, steadyFrom := now.Add(-sevenDays), now.Add(-rateWindow), now.Add(-steadyWindow)
 	for _, taken := range readings {
 		usedLately := 0.0
 		for i, q := range taken {
@@ -145,24 +147,24 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 			p := taken[i-1]
 			five := grown(p.FiveHourUsed, p.FiveHourResetsAt, q.FiveHourUsed, q.FiveHourResetsAt)
 			seven := grown(p.SevenDayUsed, p.SevenDayResetsAt, q.SevenDayUsed, q.SevenDayResetsAt)
-			if now.Sub(at) <= sevenDays {
+			if !at.Before(weekAgo) {
 				usedLately += seven
 			}
 			gap := time.Duration(q.TakenAt-p.TakenAt) * time.Second
 			// Between two readings that are far apart, others may have used the
 			// account, unless the sessions had it at both.
-			if (p.InUse && q.InUse || (p.InUse || q.InUse) && gap <= longestGap) && now.Sub(at) <= sevenDays {
+			if (p.InUse && q.InUse || (p.InUse || q.InUse) && gap <= longestGap) && !at.Before(weekAgo) {
 				shared += seven
 			}
 			if !q.InUse || gap <= 0 || gap > longestGap {
 				continue
 			}
 			fiveHour, sevenDay = fiveHour+five, sevenDay+seven
-			if now.Sub(at) <= rateWindow {
+			if !at.Before(rateFrom) {
 				// Readings are whole points, so two that are closer say little.
 				u.fiveHour = max(u.fiveHour, five/max(gap, fastestPace).Minutes())
 			}
-			if now.Sub(at) <= steadyWindow {
+			if !at.Before(steadyFrom) {
 				lastHour += five
 			}
 		}
