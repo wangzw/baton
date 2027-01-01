@@ -14,8 +14,12 @@ import (
 const (
 	minutesOfFiveHours, minutesOfAWeek = 300, 7 * 24 * 60
 	// sevenPerFive is how many points of the 7 days a point of the 5 hours costs
-	// in the simulated service, unless a world says otherwise.
-	sevenPerFive = 0.25
+	// in the simulated service, as the readings of real accounts show, unless a
+	// world says otherwise.
+	sevenPerFive = 0.165
+	// weekOfFive is the quota of the 7 days below the limit, in points of the 5
+	// hours.
+	weekOfFive = 95 / sevenPerFive
 )
 
 // world is a service whose accounts sessions use up, watched the way the daemon
@@ -397,9 +401,9 @@ func TestWeeksOfUse(t *testing.T) {
 		apart   float64
 		atLeast float64
 	}{
-		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 40, 0},
-		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 4, 4, 0, 32, 0},
-		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 2, 4, 400, 10, 90},
+		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 32, 0},
+		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 6, 4, 0, 32, 0},
+		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 3, 6, 400, 10, 90},
 		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 8, 7, 8.5, 25, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -409,8 +413,7 @@ func TestWeeksOfUse(t *testing.T) {
 			for i, seed := range test.seeds {
 				runs.Go(func() {
 					w := newWorld(account.DefaultGroup, alike(test.accounts), spread(test.accounts))
-					// The quota of the 7 days below the limit is 380 points of the 5 hours.
-					scale := test.week * 380 * float64(test.accounts) / 811
+					scale := test.week * weekOfFive * float64(test.accounts) / 811
 					if test.hour > 0 {
 						// An account gives 18 points of its 5 hours in an hour.
 						scale = test.hour * 18 * float64(test.accounts) / 16
@@ -462,8 +465,7 @@ func TestQuotaThatLapsesFirstIsUsedFirst(t *testing.T) {
 	for i, seed := range seeds {
 		runs.Go(func() {
 			w := newWorld(account.DefaultGroup, alike(accounts), ends)
-			// The quota of the 7 days below the limit is 380 points of the 5 hours.
-			results[i] = w.run(work(seed, days, 0.3*380*accounts/811), warmUp)
+			results[i] = w.run(work(seed, days, 0.3*weekOfFive*accounts/811), warmUp)
 		})
 	}
 	runs.Wait()
@@ -552,8 +554,8 @@ func TestQuotaThatComesBack(t *testing.T) {
 		anHour          int
 		stalled, unused float64
 	}{
-		"five accounts with quota to spare": {5, 0.6, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15, part: 4}, []uint64{1, 24}, 4, 4, 0, 0},
-		"more use than three accounts have": {3, 1.8, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15}, []uint64{1, 2}, 6, 7, 80, 2},
+		"five accounts with quota to spare": {5, 0.6, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15, part: 4}, []uint64{1, 24}, 6, 4, 0, 0},
+		"more use than three accounts have": {3, 1.8, comesBack{fiveHours: 2, sevenDays: 0.3, all: 0.15}, []uint64{1, 2}, 10, 7, 80, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -563,8 +565,7 @@ func TestQuotaThatComesBack(t *testing.T) {
 				runs.Go(func() {
 					w := newWorld(account.DefaultGroup, alike(test.accounts), spread(test.accounts))
 					w.giveBack(test.often, seed)
-					// The quota of the 7 days below the limit is 380 points of the 5 hours.
-					results[i] = w.run(work(seed, days, test.week*380*float64(test.accounts)/811), warmUp)
+					results[i] = w.run(work(seed, days, test.week*weekOfFive*float64(test.accounts)/811), warmUp)
 				})
 			}
 			runs.Wait()
@@ -645,7 +646,7 @@ func TestGroupsAreNeverCrossed(t *testing.T) {
 		t.Run(group, func(t *testing.T) {
 			t.Parallel()
 			w := newWorld(group, settings, spread(5))
-			got := w.run(work(3, 7, 1.5*380*2/811), 0)
+			got := w.run(work(3, 7, 1.5*weekOfFive*2/811), 0)
 			if !slices.Equal(got.visited, inGroup) {
 				t.Errorf("accounts in use were %v, want %v", got.visited, inGroup)
 			}

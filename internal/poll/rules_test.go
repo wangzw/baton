@@ -107,7 +107,7 @@ func TestDecide(t *testing.T) {
 		"lapsing quota in a busy week":   {[]account.Account{sevenDayResetsIn(9540, make("a", 0, 9)), sevenDayResetsIn(240, make("b", 0, 48))}, "a", false, 0, week(0.008), "b", "balance of the 7 days"},
 		"and in a quiet week":            {[]account.Account{sevenDayResetsIn(9540, make("a", 0, 9)), sevenDayResetsIn(240, make("b", 0, 48))}, "a", false, 0, week(0.002), "b", "balance of the 7 days"},
 		"quota that lapses too soon":     {[]account.Account{sevenDayResetsIn(9540, make("a", 0, 9)), sevenDayResetsIn(10, make("b", 0, 48))}, "a", false, 0, week(0.008), "", ""},
-		"room that cannot be used":       {[]account.Account{make("a", 0, 5), sevenDayResetsIn(120, make("b", 0, 20))}, "a", false, 0, use{}, "", ""},
+		"room that does not count":       {[]account.Account{make("a", 0, 5), sevenDayResetsIn(120, make("b", 0, 20))}, "a", false, 0, use{}, "", ""},
 		"its own quota lapses first":     {[]account.Account{sevenDayResetsIn(60, make("a", 0, 40)), make("b", 0, 0)}, "a", false, 0, use{}, "", ""},
 		"a few points are not taken up":  {[]account.Account{sevenDayResetsIn(8640, make("a", 0, 50)), sevenDayResetsIn(300, make("b", 0, 86))}, "a", false, 0, week(80.0 / 10080), "", ""},
 		"but ten points are":             {[]account.Account{sevenDayResetsIn(8640, make("a", 0, 50)), sevenDayResetsIn(300, make("b", 0, 85))}, "a", false, 0, week(80.0 / 10080), "b", "balance of the 7 days"},
@@ -338,6 +338,33 @@ func TestReadyOutlastsAFailedQuery(t *testing.T) {
 		if ready(a, start) != want {
 			t.Errorf("%d minutes after the last quota: ready is not %v", minutes, want)
 		}
+	}
+}
+
+// TestUsualRatio checks that the cost of a point of the 5 hours which is assumed
+// while the readings cover little use is within a tenth of the cost that the
+// readings of a whole 5-hour window of a real account show.
+func TestUsualRatio(t *testing.T) {
+	// The minute of each reading, and what it showed as used of the 5 hours and
+	// of the 7 days.
+	window := [][3]float64{
+		{0, 5, 33}, {10, 14, 35}, {21, 26, 37}, {33, 26, 37}, {44, 26, 37}, {56, 26, 37}, {66, 26, 37}, {77, 27, 37},
+		{87, 40, 39}, {99, 61, 43}, {109, 77, 45}, {119, 77, 45}, {129, 77, 45}, {139, 77, 45}, {149, 77, 45},
+		{159, 77, 45}, {169, 77, 45}, {179, 77, 45}, {189, 77, 45}, {199, 77, 45}, {209, 77, 45}, {220, 84, 46},
+		{230, 87, 47}, {241, 91, 48}, {253, 102, 49}, {265, 102, 49}, {277, 102, 49}, {289, 102, 49}, {295, 102, 49},
+	}
+	fiveReset, sevenReset := at(295).Unix(), at(153*60).Unix()
+	readings := make([]account.Reading, len(window))
+	for i, shown := range window {
+		readings[i] = account.Reading{
+			AccountID: 1, TakenAt: at(int(shown[0])).Unix(), InUse: true,
+			FiveHourUsed: &shown[1], FiveHourResetsAt: &fiveReset, SevenDayUsed: &shown[2], SevenDayResetsAt: &sevenReset,
+		}
+	}
+	assumed := measure([][]account.Reading{readings[:3]}, 1, at(21)).ratio
+	measured := measure([][]account.Reading{readings}, 1, at(295)).ratio
+	if math.Abs(assumed-measured) > measured/10 {
+		t.Errorf("a point of the 5 hours is assumed to cost %.3f points of the 7 days, and the readings show %.3f", assumed, measured)
 	}
 }
 

@@ -38,7 +38,7 @@ const (
 	// that is a day sooner is worth, where that is more than aDaySooner: the more
 	// of the quota is used, the more the time to the reset decides.
 	busyShare = 3.0
-	// leastRoom is how much of its 7 days an account must still be able to give
+	// leastRoom is how many points of its 7 days must count of an account for it
 	// to be taken up for their balance.
 	leastRoom = 10.0
 	// relieveWithin is how far ahead an account is seen to run dry in its 5
@@ -70,12 +70,15 @@ const (
 	// burstRate is how many points of the 5 hours a minute many sessions at once
 	// may begin to use at any time.
 	burstRate = 2.5
-	// mostSevenDay is how many points of the 7 days a minute sessions can use at
-	// most, so that room which cannot be used before the reset does not count.
+	// mostSevenDay is how many points of its 7 days count at most of an account
+	// that is not in use, for each minute until they reset. It is not the speed at
+	// which an account gives quota: with that speed, about 0.05, quota that lapses
+	// soon would rank lower.
 	mostSevenDay = 0.25
 	// usualRatio is how many points of the 7 days a point of the 5 hours costs,
-	// assumed until the readings cover ratioAfter points of the 5 hours.
-	usualRatio, ratioAfter = 0.3, 40.0
+	// assumed until the readings cover ratioAfter points of the 5 hours. It is
+	// what the readings of real accounts show.
+	usualRatio, ratioAfter = 0.165, 40.0
 	// sameWindow is how far two readings of one window may put its reset apart.
 	sameWindow = time.Minute
 )
@@ -360,8 +363,8 @@ func lasts(a account.Account, u use, now time.Time) time.Duration {
 
 // turn is how much it is an account's turn to have its 7 days used, in points
 // of them: its room, less what the time until its reset is worth, less what was
-// used of it in the last 7 days. Of an account that is not in use, room that
-// cannot be used before its reset does not count.
+// used of it in the last 7 days. Of an account that is not in use, at most
+// mostSevenDay count for each minute until its reset.
 func turn(a account.Account, u use, inUse bool, now time.Time) float64 {
 	seven := sevenDayOf(a, now)
 	room := seven.room

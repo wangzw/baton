@@ -244,9 +244,9 @@ func TestForecasts(t *testing.T) {
 	// Of two readings around the beginning of the hours, the use counts as far
 	// as its time lies in them: what a window that began anew 185 minutes ago
 	// shows after 15 minutes was used in those. It tells nothing about the cost.
-	anew := []account.Reading{read(13, 190, 50, -185, 20, 6000), read(13, 170, 12, 115, 20, 6000), read(13, 120, 12, 115, 20, 6000), read(13, 60, 12, 115, 20, 6000), read(13, 0, 12, 115, 20, 6000)}
+	anew := []account.Reading{read(13, 190, 50, -185, 62, 6000), read(13, 170, 12, 115, 62, 6000), read(13, 120, 12, 115, 62, 6000), read(13, 60, 12, 115, 62, 6000), read(13, 0, 12, 115, 62, 6000)}
 	each, _ = Forecasts([]account.Account{after(13, "anew", anew[4])}, anew, "", "", start)
-	check("anew", each[13], want{0, -1, 0, -1}, want{8.0 / 3, -1, 8.0 / 3 * usualRatio, 5625}, nothing)
+	check("anew", each[13], want{0, -1, 0, -1}, want{8.0 / 3, -1, 8.0 / 3 * usualRatio, 33 / (8.0 / 3 * usualRatio) * 60}, nothing)
 
 	// A reading without the 5 hours says nothing, and neither does anything
 	// about an account whose latest reading lacks a window.
@@ -272,13 +272,13 @@ func TestForecasts(t *testing.T) {
 	_, together = Forecasts([]account.Account{after(21, "first", first[1]), after(22, "second", second[5])}, join(first, second), account.DefaultGroup, "first", start)
 	check("group over the reset that comes first", together[:1], want{40, 225, 8, whatever})
 
-	// An account with 2 points of its 7 days left gives 2/0.3 of its 5 hours,
-	// after the 20 of the one in use.
-	first = []account.Reading{read(21, 60, 40, 160, 31, 5760), read(21, 0, 70, 160, 40, 5760)}
+	// An account with 2 points of its 7 days left gives what these are worth of
+	// its 5 hours at the usual cost, after the 20 of the one in use.
+	first = []account.Reading{read(21, 60, 40, 160, 35, 5760), read(21, 0, 70, 160, 40, 5760)}
 	first[0].InUse, first[1].InUse = true, true
 	second = still(22, 1, 200, 93, 2880)
 	_, together = Forecasts([]account.Account{after(21, "first", first[1]), after(22, "second", second[5])}, join(first, second), account.DefaultGroup, "first", start)
-	check("group with little left of the 7 days", together[:1], want{30, 160.0 / 3, 9, whatever})
+	check("group with little left of the 7 days", together[:1], want{30, 40 + 2/usualRatio/30*60, 30 * usualRatio, whatever})
 
 	// The 7 days are not used while the 5 hours are waited for: 30 points and
 	// then 90 cost 36 of the 40 that are left until they reset.
