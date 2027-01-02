@@ -97,32 +97,40 @@ func settingsChange(params setParams) (func(*account.Settings), error) {
 			return nil, err
 		}
 	}
-	limit := func(option, text string) (float64, error) {
-		if text == "" {
-			return 0, nil
+	// limit reads a limit that was given: a percentage, or 0 for the default.
+	limit := func(option, text string) (value float64, given bool, err error) {
+		switch text {
+		case "":
+			return 0, false, nil
+		case "default":
+			return 0, true, nil
 		}
-		value, err := strconv.Atoi(strings.TrimSuffix(text, "%"))
-		if err != nil || value < 1 || value > 100 {
-			return 0, fmt.Errorf("%s must be a whole number from 1 to 100", option)
+		percent, err := strconv.Atoi(strings.TrimSuffix(text, "%"))
+		if err != nil || percent < 1 || percent > 100 {
+			return 0, false, fmt.Errorf("%s must be a whole number from 1 to 100, or default", option)
 		}
-		return float64(value), nil
+		return float64(percent), true, nil
 	}
-	five, err := limit("--max-5h", params.Max5h)
+	five, fiveGiven, err := limit("--max-5h", params.Max5h)
 	if err != nil {
 		return nil, err
 	}
-	seven, err := limit("--max-7d", params.Max7d)
+	seven, sevenGiven, err := limit("--max-7d", params.Max7d)
 	if err != nil {
 		return nil, err
 	}
-	if mode == "" && params.Group == "" && five == 0 && seven == 0 {
+	if mode == "" && params.Group == "" && !fiveGiven && !sevenGiven {
 		return nil, errors.New("nothing to change; give --switching, --group, --max-5h or --max-7d")
 	}
 	return func(s *account.Settings) {
 		s.Switching = cmp.Or(mode, s.Switching)
 		s.Group = cmp.Or(params.Group, s.Group)
-		s.FiveHourLimit = cmp.Or(five, s.FiveHourLimit)
-		s.SevenDayLimit = cmp.Or(seven, s.SevenDayLimit)
+		if fiveGiven {
+			s.FiveHourLimit = five
+		}
+		if sevenGiven {
+			s.SevenDayLimit = seven
+		}
 	}, nil
 }
 

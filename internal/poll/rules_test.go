@@ -11,11 +11,14 @@ import (
 var start = time.Unix(1_000_000, 0)
 
 // signedInAccount is an account that takes part, with a 5-hour window that
-// began just now and a 7-day window that resets in 100 hours.
+// began just now and a 7-day window that resets in 100 hours. Its limits are
+// set to 90 and 95, so that they do not depend on the time to the reset.
 func signedInAccount(name string, five, seven float64) account.Account {
 	fiveReset, sevenReset := start.Unix()+5*3600, start.Unix()+100*3600
+	settings := account.DefaultSettings()
+	settings.FiveHourLimit, settings.SevenDayLimit = 90, 95
 	return account.Account{
-		Name: name, Dir: name, Auth: account.AuthOAuth, Status: account.StatusOK, Settings: account.DefaultSettings(),
+		Name: name, Dir: name, Auth: account.AuthOAuth, Status: account.StatusOK, Settings: settings,
 		FiveHourUsed: &five, FiveHourResetsAt: &fiveReset, SevenDayUsed: &seven, SevenDayResetsAt: &sevenReset,
 	}
 }
@@ -142,6 +145,36 @@ func TestDecide(t *testing.T) {
 		})
 		if target.Name != test.want || reason != test.reason {
 			t.Errorf("%s: got %q (%s), want %q (%s)", name, target.Name, reason, test.want, test.reason)
+		}
+	}
+}
+
+// TestLimitThatWasNotSet checks that an account for which no limit was set is
+// left at 95% of its 7 days when they begin and at more the nearer their reset
+// is, that its 5 hours do not rise, and that a limit that was set holds.
+func TestLimitThatWasNotSet(t *testing.T) {
+	unset := func(a account.Account) account.Account {
+		a.Settings.FiveHourLimit, a.Settings.SevenDayLimit = 0, 0
+		return a
+	}
+	make := signedInAccount
+	for name, test := range map[string]struct {
+		inUse account.Account
+		want  string
+	}{
+		"as the 7 days begin":          {unset(sevenDayResetsIn(10080, make("a", 0, 95))), "b"},
+		"half way below the limit":     {unset(sevenDayResetsIn(5040, make("a", 0, 96))), ""},
+		"half way above the limit":     {unset(sevenDayResetsIn(5040, make("a", 0, 98))), "b"},
+		"an hour before the reset":     {unset(sevenDayResetsIn(60, make("a", 0, 99))), ""},
+		"a limit that was set":         {sevenDayResetsIn(60, make("a", 0, 96)), "b"},
+		"the 5 hours before the reset": {unset(fiveHourResetsIn(1, make("a", 90, 0))), "b"},
+	} {
+		// The account is pinned, so that it is not left for balance.
+		target, reason := decide(situation{
+			accounts: []account.Account{test.inUse, make("b", 0, 0)}, active: "a", group: account.DefaultGroup, pinned: true, now: start,
+		})
+		if target.Name != test.want || test.want != "" && reason != "quota nearly used up" {
+			t.Errorf("%s: got %q (%s), want %q", name, target.Name, reason, test.want)
 		}
 	}
 }

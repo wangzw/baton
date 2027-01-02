@@ -195,26 +195,31 @@ func grown(before *float64, beforeReset *int64, after *float64, afterReset *int6
 	return max(*after-*before, 0)
 }
 
-// window is one quota window of an account: the percentage points it may still
-// use below its limit, and the time until the reset.
+// window is one quota window of an account: the limit that holds now, the
+// percentage points it may still use below it, and the time until the reset.
 type window struct {
-	room float64
-	left time.Duration
+	limit, room float64
+	left        time.Duration
 }
 
-func windowOf(percentage *float64, resetsAt *int64, limit float64, length time.Duration, now time.Time) window {
-	if percentage == nil || resetsAt == nil || now.Unix() >= *resetsAt {
-		return window{room: max(limit, 0), left: length}
+// windowOf is the window that has used percentage and resets at resetsAt. limit
+// is the limit that holds while the window resets in the given time.
+func windowOf(percentage *float64, resetsAt *int64, limit func(left time.Duration) float64, length time.Duration, now time.Time) window {
+	used, left := 0.0, length
+	if percentage != nil && resetsAt != nil && now.Unix() < *resetsAt {
+		used, left = *percentage, time.Unix(*resetsAt, 0).Sub(now)
 	}
-	return window{room: max(limit-*percentage, 0), left: time.Unix(*resetsAt, 0).Sub(now)}
+	holds := max(limit(left), 0)
+	return window{limit: holds, room: max(holds-used, 0), left: left}
 }
 
 func fiveHourOf(a account.Account, now time.Time) window {
-	return windowOf(a.FiveHourUsed, a.FiveHourResetsAt, a.Settings.FiveHourLimit, fiveHours, now)
+	limit := func(time.Duration) float64 { return a.Settings.LimitOfFiveHours() }
+	return windowOf(a.FiveHourUsed, a.FiveHourResetsAt, limit, fiveHours, now)
 }
 
 func sevenDayOf(a account.Account, now time.Time) window {
-	return windowOf(a.SevenDayUsed, a.SevenDayResetsAt, a.Settings.SevenDayLimit, sevenDays, now)
+	return windowOf(a.SevenDayUsed, a.SevenDayResetsAt, a.Settings.LimitOfSevenDays, sevenDays, now)
 }
 
 func exhausted(a account.Account, now time.Time) bool {
@@ -347,7 +352,7 @@ func turn(a account.Account, u use, inUse bool, now time.Time) float64 {
 	seven := sevenDayOf(a, now)
 	room := seven.room
 	// The readings may miss use that the window shows.
-	lately := max(u.lately[a.ID], a.Settings.SevenDayLimit-room)
+	lately := max(u.lately[a.ID], seven.limit-room)
 	if !inUse {
 		room = min(room, mostSevenDay*seven.left.Minutes())
 	}

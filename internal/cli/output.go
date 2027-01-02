@@ -55,11 +55,15 @@ type view struct {
 	AttemptedAt time.Time `json:"attempted_at"`
 
 	Auth account.Auth `json:"auth"`
-	// These are null for an account with a token, which takes no part.
+	// These are null for an account with a token, which takes no part. The
+	// limits are those that hold now.
 	Switching     *account.Switching `json:"switching"`
 	Group         *string            `json:"group"`
 	FiveHourLimit *float64           `json:"five_hour_limit"`
 	SevenDayLimit *float64           `json:"seven_day_limit"`
+	// sevenDayRises says that no limit of the 7 days was set, so that it rises
+	// until they reset.
+	sevenDayRises bool
 	// These are known only for an account signed in with OAuth.
 	Email          *string    `json:"email"`
 	Organization   *string    `json:"organization"`
@@ -171,7 +175,9 @@ func viewOf(a account.Account, now time.Time) view {
 	}
 	v.SignedInAt, v.Email = &set, &a.Email
 	v.Switching, v.Group = &a.Settings.Switching, &a.Settings.Group
-	v.FiveHourLimit, v.SevenDayLimit = &a.Settings.FiveHourLimit, &a.Settings.SevenDayLimit
+	five, seven := a.Limits(now)
+	seven = math.Round(seven*10) / 10
+	v.FiveHourLimit, v.SevenDayLimit, v.sevenDayRises = &five, &seven, a.Settings.SevenDayLimit == 0
 	if a.Organization != "" {
 		v.Organization = &a.Organization
 	}
@@ -450,10 +456,14 @@ func (p *program) printDetail(v view) error {
 		if v.LoginExpiresAt != nil {
 			expires = stamp(*v.LoginExpiresAt)
 		}
+		sevenDays := percentText(*v.SevenDayLimit) + " of the 7 days"
+		if v.sevenDayRises {
+			sevenDays += " now, 100% at their reset"
+		}
 		rows = append(rows, []string{"Email", text(v.Email)}, []string{"Organization", text(v.Organization)},
 			[]string{"Plan", text(v.Plan)}, []string{"Signed in", stamp(*v.SignedInAt)}, []string{"Sign-in expires by", expires},
 			[]string{"Switching", string(*v.Switching)}, []string{"Group", *v.Group},
-			[]string{"Left at", percentText(*v.FiveHourLimit) + " of the 5 hours, " + percentText(*v.SevenDayLimit) + " of the 7 days"})
+			[]string{"Left at", percentText(*v.FiveHourLimit) + " of the 5 hours, " + sevenDays})
 	}
 	if v.Error != nil {
 		rows = append(rows, []string{"Last error", *v.Error})

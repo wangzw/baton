@@ -228,9 +228,11 @@ type tank struct {
 }
 
 // meter is one window of a quota, with times in hours from now. A window that
-// does not run begins with its next use and has all of its limit as room.
+// does not run begins with its next use and has all of its limit as room. While
+// it runs, its limit rises by rises points an hour.
 type meter struct {
 	room, limit float64
+	rises       float64
 	runs        bool
 	ends        float64
 	length      float64
@@ -247,21 +249,25 @@ func (m meter) due(t float64) float64 {
 // tankOf is the account as it is now, after perHour points of its 5 hours an
 // hour since its quota was read.
 func tankOf(a account.Account, perHour, cost float64, now time.Time) tank {
-	fiveLimit, sevenLimit := 100.0, 100.0
+	all := func(time.Duration) float64 { return 100 }
+	five, seven := all, all
 	if a.Auth == account.AuthOAuth {
-		fiveLimit, sevenLimit = a.Settings.FiveHourLimit, a.Settings.SevenDayLimit
+		five, seven = func(time.Duration) float64 { return a.Settings.LimitOfFiveHours() }, a.Settings.LimitOfSevenDays
 	}
 	since := perHour * max(now.Sub(time.Unix(a.FetchedAt, 0)).Hours(), 0)
-	meterOf := func(used *float64, resetsAt *int64, limit, since float64, length time.Duration) meter {
-		m := meter{room: max(limit, 0), limit: max(limit, 0), length: length.Hours()}
+	// limit is the limit that holds while the window resets in the given time.
+	meterOf := func(used *float64, resetsAt *int64, limit func(time.Duration) float64, since float64, length time.Duration) meter {
+		begins := max(limit(length), 0)
+		m := meter{room: begins, limit: begins, rises: (limit(0) - limit(length)) / length.Hours(), length: length.Hours()}
 		if used != nil && resetsAt != nil && now.Unix() < *resetsAt {
-			m.room, m.runs, m.ends = max(limit-*used-since, 0), true, time.Unix(*resetsAt, 0).Sub(now).Hours()
+			left := time.Unix(*resetsAt, 0).Sub(now)
+			m.room, m.runs, m.ends = max(limit(left)-*used-since, 0), true, left.Hours()
 		}
 		return m
 	}
 	return tank{cost: cost, meters: [2]meter{
-		ofFive:  meterOf(a.FiveHourUsed, a.FiveHourResetsAt, fiveLimit, since, fiveHours),
-		ofSeven: meterOf(a.SevenDayUsed, a.SevenDayResetsAt, sevenLimit, since*cost, sevenDays),
+		ofFive:  meterOf(a.FiveHourUsed, a.FiveHourResetsAt, five, since, fiveHours),
+		ofSeven: meterOf(a.SevenDayUsed, a.SevenDayResetsAt, seven, since*cost, sevenDays),
 	}}
 }
 
@@ -344,9 +350,13 @@ func play(tanks []tank, perHour float64, which int) (float64, bool) {
 				w.runs, w.ends = true, t+w.length
 			}
 		}
-		step := min(k.meters[ofFive].room/perHour, horizon-t)
-		if k.cost > 0 {
-			step = min(step, k.meters[ofSeven].room/(perHour*k.cost))
+		// A meter loses what is used of it, less what its limit rises.
+		loses := [2]float64{ofFive: perHour - k.meters[ofFive].rises, ofSeven: perHour*k.cost - k.meters[ofSeven].rises}
+		step := horizon - t
+		for m, by := range loses {
+			if by > 0 {
+				step = min(step, k.meters[m].room/by)
+			}
 		}
 		for _, any := range tanks {
 			for _, w := range any.meters {
@@ -355,8 +365,18 @@ func play(tanks []tank, perHour float64, which int) (float64, bool) {
 				}
 			}
 		}
-		k.meters[ofFive].room -= perHour * step
-		k.meters[ofSeven].room -= perHour * k.cost * step
+		for i := range tanks {
+			for m := range tanks[i].meters {
+				switch w := &tanks[i].meters[m]; {
+				case i == serving:
+					w.room -= loses[m] * step
+				case w.runs && w.room > tiny:
+					// A meter without room stays so until its reset: what its
+					// limit gives back would be used a point at a time.
+					w.room += w.rises * step
+				}
+			}
+		}
 		t += step
 	}
 	return 0, false

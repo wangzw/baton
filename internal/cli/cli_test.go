@@ -899,9 +899,26 @@ func TestAccountSettings(t *testing.T) {
 	if v := read("token"); v.Switching != nil || v.Group != nil {
 		t.Errorf("a token account has settings: %+v", v)
 	}
-	if got := f.must("", "show", "c"); !strings.Contains(got.stdout, "70% of the 5 hours, 60% of the 7 days") {
+	if got := f.must("", "show", "c"); !strings.Contains(got.stdout, "70% of the 5 hours, 60% of the 7 days\n") {
 		t.Errorf("show: %s", got.stdout)
 	}
+	// Without limits of its own, an account is left at 90% of its 5 hours, and
+	// at 95% of its 7 days or more, the more the nearer their reset is. Here
+	// they reset in 90 minutes, which is nearly 100%.
+	unset := func(name string) {
+		t.Helper()
+		if v := read(name); *v.FiveHourLimit != 90 || *v.SevenDayLimit != 100 {
+			t.Errorf("limits of %s = %v and %v", name, *v.FiveHourLimit, *v.SevenDayLimit)
+		}
+		if got := f.must("", "show", name); !strings.Contains(got.stdout, "90% of the 5 hours, 100% of the 7 days now, 100% at their reset\n") {
+			t.Errorf("show %s: %s", name, got.stdout)
+		}
+	}
+	unset("a")
+	f.must("", "set", "c", "--max-5h", "default", "--max-7d", "default")
+	unset("c")
+	f.must("", "set", "c", "--max-5h", "70", "--max-7d", "60")
+	check()
 
 	f.refused("several groups of accounts (company, default)", "", "enable")
 	f.uses("own@x.test")
@@ -1327,7 +1344,8 @@ func TestListForecasts(t *testing.T) {
 	if got := f.must("", "list"); strings.Contains(got.stdout, "USE/H") || !strings.HasPrefix(got.stdout, "   NAME") && !strings.HasPrefix(got.stdout, "  NAME") {
 		t.Errorf("list forecasts without a reading:\n%s", got.stdout)
 	}
-	f.must("", "set", "b", "--max-5h", "45")
+	f.must("", "set", "a", "--max-7d", "95")
+	f.must("", "set", "b", "--max-5h", "45", "--max-7d", "95")
 	f.must("", "enable")
 	// The 5 hours reset in 90 minutes. One account used 5 points of them an hour
 	// before and 60 in the last hour, at 0.2 points of its 7 days each, and has

@@ -106,13 +106,24 @@ func (w *world) left(i int) float64 {
 	return max(min(100-w.five[i], (100-w.seven[i])/w.perFive), 0)
 }
 
+// limits are the limits of the account that hold in that minute.
+func (w *world) limits(i, minute int) (five, seven float64) {
+	left := minutesOfAWeek
+	if w.sevenEnd[i] != 0 {
+		left = max(w.sevenEnd[i]-minute, 0)
+	}
+	s := w.accounts[i].Settings
+	return s.LimitOfFiveHours(), s.LimitOfSevenDays(time.Duration(left) * time.Minute)
+}
+
 // roomFor reports whether an account other than the one the sessions use, and
-// which baton may use, has that much room below its limits.
-func (w *world) roomFor(serving int, five, seven float64) bool {
+// which baton may use, has that much room below its limits in that minute.
+func (w *world) roomFor(serving, minute int, five, seven float64) bool {
 	for i, a := range w.accounts {
 		s := a.Settings
+		fiveLimit, sevenLimit := w.limits(i, minute)
 		if i != serving && s.Group == w.group && s.Switching != account.SwitchingOff &&
-			w.five[i] <= s.FiveHourLimit-five && w.seven[i] <= s.SevenDayLimit-seven {
+			w.five[i] <= fiveLimit-five && w.seven[i] <= sevenLimit-seven {
 			return true
 		}
 	}
@@ -123,7 +134,7 @@ func (w *world) roomFor(serving int, five, seven float64) bool {
 // first, at least an hour before those of the one the sessions use, and which
 // had room for that use on top of five and seven, or -1. five and seven are
 // what each account could have taken before, in points of the 5 hours.
-func (w *world) sooner(serving int, given float64, five, seven []float64) int {
+func (w *world) sooner(serving, minute int, given float64, five, seven []float64) int {
 	first := -1
 	for i, a := range w.accounts {
 		s := a.Settings
@@ -131,7 +142,8 @@ func (w *world) sooner(serving int, given float64, five, seven []float64) int {
 			continue
 		}
 		before := w.sevenEnd[serving] == 0 || w.sevenEnd[i]+60 <= w.sevenEnd[serving]
-		fits := w.five[i]+five[i]+given <= s.FiveHourLimit && w.seven[i]+(seven[i]+given)*w.perFive <= s.SevenDayLimit
+		fiveLimit, sevenLimit := w.limits(i, minute)
+		fits := w.five[i]+five[i]+given <= fiveLimit && w.seven[i]+(seven[i]+given)*w.perFive <= sevenLimit
 		if before && fits && (first < 0 || w.sevenEnd[i] < w.sevenEnd[first]) {
 			first = i
 		}
@@ -242,7 +254,8 @@ func (w *world) run(demand []float64, from int) outcome {
 			if w.sevenEnd[i] != 0 && minute >= w.sevenEnd[i] {
 				if minute >= from {
 					out.used[i], resets[i] = out.used[i]+w.seven[i], resets[i]+1
-					out.lapsed += min(max(w.accounts[i].Settings.SevenDayLimit-w.seven[i], 0), couldSeven[i]*w.perFive)
+					_, limit := w.limits(i, minute)
+					out.lapsed += min(max(limit-w.seven[i], 0), couldSeven[i]*w.perFive)
 				}
 				w.seven[i], w.sevenEnd[i], couldSeven[i] = 0, 0, 0
 			}
@@ -265,22 +278,22 @@ func (w *world) run(demand []float64, from int) outcome {
 		out.visited[serving] = true
 		if given := min(asked, w.left(serving)); asked > 0 {
 			if given > 0 {
-				if i := w.sooner(serving, given, couldFive, couldSeven); i >= 0 {
+				if i := w.sooner(serving, minute, given, couldFive, couldSeven); i >= 0 {
 					couldFive[i], couldSeven[i] = couldFive[i]+given, couldSeven[i]+given
 				}
 				w.spend(serving, minute, given)
 			}
 			if short := given < asked; short && minute >= from {
 				out.stalled++
-				if w.roomFor(serving, 5, 2) {
+				if w.roomFor(serving, minute, 5, 2) {
 					out.unused++
 				}
 				if !stalled {
 					out.stops++
 					switch {
-					case w.roomFor(serving, 5, 2):
+					case w.roomFor(serving, minute, 5, 2):
 						out.needless++
-					case w.roomFor(serving, 1, 1):
+					case w.roomFor(serving, minute, 1, 1):
 						out.lesser++
 					}
 				}
@@ -403,7 +416,7 @@ func TestWeeksOfUse(t *testing.T) {
 	}{
 		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 38, 0},
 		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 6, 4, 0, 32, 0},
-		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 3, 6, 400, 10, 90},
+		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 4, 6, 400, 10, 90},
 		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 8, 7, 8.5, 25, 0},
 	} {
 		t.Run(name, func(t *testing.T) {

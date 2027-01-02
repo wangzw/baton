@@ -2,6 +2,7 @@
 package account
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"errors"
@@ -57,14 +58,50 @@ type Settings struct {
 	Switching Switching
 	// Group names the accounts that baton may switch between.
 	Group string `gorm:"column:group_name"`
-	// An account is left when it has used these percentages.
+	// An account is left when it has used these percentages. 0 is the limit of
+	// an account for which a person set none.
 	FiveHourLimit float64
 	SevenDayLimit float64
 }
 
+// The limits of an account for which a person set none. That of the 7 days
+// holds when they begin and rises evenly to 100 at their reset. That of the 5
+// hours does not rise: its room is what a sudden burst uses before the account
+// is left.
+const (
+	usualFiveHourLimit = 90.0
+	usualSevenDayLimit = 95.0
+	sevenDays          = 7 * 24 * time.Hour
+)
+
 // DefaultSettings are the settings of a new account.
 func DefaultSettings() Settings {
-	return Settings{Switching: SwitchingAuto, Group: DefaultGroup, FiveHourLimit: 90, SevenDayLimit: 95}
+	return Settings{Switching: SwitchingAuto, Group: DefaultGroup}
+}
+
+// LimitOfFiveHours is the percentage of its 5 hours at which the account is
+// left.
+func (s Settings) LimitOfFiveHours() float64 {
+	return cmp.Or(s.FiveHourLimit, usualFiveHourLimit)
+}
+
+// LimitOfSevenDays is the percentage of its 7 days at which the account is left
+// while they reset in left.
+func (s Settings) LimitOfSevenDays(left time.Duration) float64 {
+	if s.SevenDayLimit != 0 {
+		return s.SevenDayLimit
+	}
+	return 100 - (100-usualSevenDayLimit)*float64(min(max(left, 0), sevenDays))/float64(sevenDays)
+}
+
+// Limits are the percentages of its 5 hours and of its 7 days at which the
+// account is left at now.
+func (a Account) Limits(now time.Time) (fiveHour, sevenDay float64) {
+	left := sevenDays
+	if a.SevenDayResetsAt != nil && now.Unix() < *a.SevenDayResetsAt {
+		left = time.Unix(*a.SevenDayResetsAt, 0).Sub(now)
+	}
+	return a.Settings.LimitOfFiveHours(), a.Settings.LimitOfSevenDays(left)
 }
 
 var (

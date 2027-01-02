@@ -11,14 +11,20 @@ import (
 // wait for a reset of their 5 hours and of their 7 days.
 func TestPlay(t *testing.T) {
 	// A window with that room below its limit, which ends in so many hours and
-	// does not run without them.
+	// does not run without them, and whose limit rises by the last number.
 	window := func(length float64, of []float64) meter {
 		m := meter{room: of[0], limit: of[1], length: length}
 		if len(of) > 2 {
 			m.runs, m.ends = true, of[2]
 		}
+		if len(of) > 3 {
+			m.rises = of[3]
+		}
 		return m
 	}
+	// rises is by how much the limit of the 7 days rises in an hour when none
+	// was set.
+	const rises = 5.0 / 168
 	tankOf := func(cost float64, five, seven []float64) tank {
 		return tank{cost: cost, meters: [2]meter{window(5, five), window(168, seven)}}
 	}
@@ -57,6 +63,14 @@ func TestPlay(t *testing.T) {
 		// Its 5 hours never have room, so its 7 days are not what it waits for.
 		"left at nothing of its 5 hours":       {[]tank{tankOf(0.2, []float64{0, 0, 2}, []float64{50, 95, 100})}, 10, 0, -1},
 		"left at nothing before a window runs": {[]tank{tankOf(0.2, []float64{0, 0}, []float64{50, 95, 100})}, 10, 0, -1},
+		// 6 points last 6/(2-rises) hours instead of 3.
+		"a limit that rises while it is used": {[]tank{tankOf(0.2, []float64{90, 90}, []float64{6, 95, 84, rises})}, 10, -1, 6 / (2 - rises) * 60},
+		// The second has 4 points more by what its limit rose while the first was
+		// used, which takes 4/(2-rises) hours.
+		"a limit that rises while another is used": {
+			[]tank{tankOf(0.2, []float64{90, 90}, []float64{4, 95, 10, rises}), tankOf(0.2, []float64{90, 90}, []float64{4, 95, 100, rises})},
+			10, -1, (4 + 4 + rises*4/(2-rises)) / (2 - rises) * 60,
+		},
 	} {
 		for which, want := range []float64{test.five, test.seven} {
 			after, waits := play(test.tanks, test.perHour, which)
@@ -67,6 +81,27 @@ func TestPlay(t *testing.T) {
 			if math.Abs(got-want) > 0.05 {
 				t.Errorf("%s: the wait for quota %d begins after %.2f minutes, want %.2f", name, which, got, want)
 			}
+		}
+	}
+}
+
+// TestTankOfALimitThatWasNotSet checks that the 7 days of an account for which
+// no limit was set have the room below the limit that holds now and a limit
+// that rises to 100 at their reset, and that a limit that was set does not.
+func TestTankOfALimitThatWasNotSet(t *testing.T) {
+	set := sevenDayResetsIn(5040, signedInAccount("a", 0, 90))
+	unset := set
+	unset.Settings.SevenDayLimit = 0
+	for name, test := range map[string]struct {
+		account     account.Account
+		room, rises float64
+	}{
+		"set":     {set, 5, 0},
+		"not set": {unset, 7.5, 5.0 / 168},
+	} {
+		got := tankOf(test.account, 0, 0.2, start).meters[ofSeven]
+		if math.Abs(got.room-test.room) > 1e-9 || math.Abs(got.rises-test.rises) > 1e-9 || got.limit != 95 {
+			t.Errorf("%s: room %v below a limit that begins at %v and rises by %v an hour, want %v below 95 and %v", name, got.room, got.limit, got.rises, test.room, test.rises)
 		}
 	}
 }

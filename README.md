@@ -50,7 +50,7 @@ Run `claude` as usual. `baton` replaces Claude Code's default sign-in, so runnin
 
 After each round of queries the daemon looks at the account in use and switches when any of these is true:
 
-- The account has used 90% of its 5-hour quota or 95% of its 7-day quota. You can [change these limits](#settings-of-an-account) for each account.
+- The account has reached a limit: 90% of its 5-hour quota, or of its 7-day quota 95% when the 7 days begin, rising evenly to 100% at their reset. You can [set other limits](#settings-of-an-account) for each account.
 - At the rate your sessions use it, the account would reach one of these limits within 5 minutes.
 - Its sign-in has expired.
 - Another account is better to use by a clear margin, as described below, and the last switch was at least 15 minutes ago.
@@ -93,7 +93,7 @@ baton set old --switching off           # only query its quota
 
 - `--switching` is `auto` by default. A `reserve` account is used when no `auto` account of the group can follow, and left as soon as one can serve for 15 minutes again. An account in use that you set to `off` is left as soon as another one has room. An account that is `off` is never chosen by `baton`.
 - `--group` is `default` for a new account; `baton login NAME --group GROUP` puts it into another one from the start. Automatic switching never leaves a group, even when all its accounts are used up.
-- `--max-5h` and `--max-7d` are the percentages at which `baton` leaves the account, 90 and 95 by default.
+- `--max-5h` and `--max-7d` are the percentages at which `baton` leaves the account. Without them it leaves the account at 90% of its 5 hours, and at 95% of its 7 days when they begin, rising evenly to 100% at their reset, so that less of the 7 days is left over when they lapse. A percentage that you set holds at all times, and `default` takes it back. An account that was registered before `baton` 0.8.0 has 90 and 95 set; `baton set NAME --max-7d default` lets its limit rise.
 
 Use groups when accounts should not see each other's conversations, such as those of a company and your own. With several groups, `baton enable --group GROUP` says which one to begin with.
 
@@ -136,7 +136,7 @@ Forecast at the use of the last 1, 3 and 5 hours:
 
 `USE/H` is the mean use of the 5-hour quota in percentage points an hour, over the last 1, 3 and 5 hours. `5H LASTS` and `7D LASTS` say what happens if that use goes on: the time until the 5-hour or the 7-day quota is used up and its reset must be waited for, or `ok` when it lasts until it has reset. A `-` means that the queries do not tell the use of those hours, because they cover less than three quarters of them. That is so right after an account was added, and after the daemon or the computer was off: two queries that lie further apart than a quarter of the hours do not count at their beginning. An account with nothing but `-` is left out.
 
-The use of an account is what its own queries show, so use on other machines counts too. An account that is signed in is used up at the [limits you set](#settings-of-an-account) for it, one with a token when nothing is left. The queries report whole percentages, and the 7-day one changes too slowly to show the use of an hour. So `baton` takes the use of the 7 days from that of the 5 hours, and from what a point of the 5 hours has cost the account in the last 7 days. Until an account has used 40 points, the cost is that of all accounts together, and 0.165 until they have used 40.
+The use of an account is what its own queries show, so use on other machines counts too. An account that is signed in is used up at [its limits](#settings-of-an-account), one with a token when nothing is left. The queries report whole percentages, and the 7-day one changes too slowly to show the use of an hour. So `baton` takes the use of the 7 days from that of the 5 hours, and from what a point of the 5 hours has cost the account in the last 7 days. Until an account has used 40 points, the cost is that of all accounts together, and 0.165 until they have used 40.
 
 `baton` plays the use forward. The 7-day quota is used only while the 5-hour quota has room, so the waits for the 5 hours are part of how long the 7 days last, and after a reset the next window begins with the first use.
 
