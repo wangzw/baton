@@ -464,6 +464,37 @@ func TestWeeksOfUse(t *testing.T) {
 	}
 }
 
+// TestLastPointsBeforeTheReset checks that sessions which use an account that
+// may use all of its 7 days, because no limit was set and they reset soon or
+// because its limit was set to 100, do not stop while another account has
+// room: at any steady rate they leave it before the service refuses them.
+func TestLastPointsBeforeTheReset(t *testing.T) {
+	for _, limit := range []float64{0, 100} {
+		for _, hours := range []int{1, 2, 4, 6, 12, 24, 48} {
+			for _, rate := range []float64{0.1, 0.2, 0.3, 0.5, 0.8, 1, 1.2, 1.5, 2, 2.5, 3, 4, 6} {
+				for _, part := range []float64{0, 0.25, 0.5, 0.75} {
+					settings := alike(2)
+					settings[0].SevenDayLimit = limit
+					w := newWorld(account.DefaultGroup, settings, []int{hours * 60, 6 * 1440})
+					// The account is in use from 4 points below the service's
+					// limit, so that the rate is known at the last ones, and
+					// for nothing but its limits.
+					w.seven[0], w.seven[1] = 96+part, 50
+					w.pinned = true
+					// Long enough to use those points, and not so long that the 5
+					// hours of both accounts run out.
+					minutes := min(hours*60-1, int(170/rate), int(4.5/w.perFive/rate)+30)
+					out := w.run(slices.Repeat([]float64{rate}, minutes), 0)
+					if out.needless+out.lesser > 0 {
+						t.Errorf("limit %v, %d hours before the reset at %.1f points a minute, from %.2f: %d stops while the other account had room, %d minutes without quota",
+							limit, hours, rate, 96+part, out.needless+out.lesser, out.stalled)
+					}
+				}
+			}
+		}
+	}
+}
+
 // TestQuotaThatLapsesFirstIsUsedFirst checks over simulated weeks, in which the
 // sessions use 30% of the quota of nine accounts and five of them reset within
 // a day, that the quota which lapses although it could have taken use that

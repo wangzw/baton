@@ -16,6 +16,10 @@ const (
 
 	// leaveWithin is how long before a limit the account in use is left.
 	leaveWithin = 5 * time.Minute
+	// unseen is how many points of a window an account may have used beyond
+	// what a reading shows: the service reports whole points, and refuses
+	// requests at 100 of them.
+	unseen = 1.0
 	// The account that follows lasts lastsEnough, or else lastsLonger times as
 	// long as the one that is left.
 	lastsEnough = 15 * time.Minute
@@ -196,10 +200,11 @@ func grown(before *float64, beforeReset *int64, after *float64, afterReset *int6
 }
 
 // window is one quota window of an account: the limit that holds now, the
-// percentage points it may still use below it, and the time until the reset.
+// percentage points a reading shows as used, those that are sure to be left
+// below the limit, and the time until the reset.
 type window struct {
-	limit, room float64
-	left        time.Duration
+	limit, used, room float64
+	left              time.Duration
 }
 
 // windowOf is the window that has used percentage and resets at resetsAt. limit
@@ -210,7 +215,7 @@ func windowOf(percentage *float64, resetsAt *int64, limit func(left time.Duratio
 		used, left = *percentage, time.Unix(*resetsAt, 0).Sub(now)
 	}
 	holds := max(limit(left), 0)
-	return window{limit: holds, room: max(holds-used, 0), left: left}
+	return window{limit: holds, used: used, room: max(min(holds, 100-unseen)-used, 0), left: left}
 }
 
 func fiveHourOf(a account.Account, now time.Time) window {
@@ -352,7 +357,7 @@ func turn(a account.Account, u use, inUse bool, now time.Time) float64 {
 	seven := sevenDayOf(a, now)
 	room := seven.room
 	// The readings may miss use that the window shows.
-	lately := max(u.lately[a.ID], seven.limit-room)
+	lately := max(u.lately[a.ID], seven.used)
 	if !inUse {
 		room = min(room, mostSevenDay*seven.left.Minutes())
 	}

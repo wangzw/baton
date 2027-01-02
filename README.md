@@ -51,6 +51,7 @@ Run `claude` as usual. `baton` replaces Claude Code's default sign-in, so runnin
 After each round of queries the daemon looks at the account in use and switches when any of these is true:
 
 - The account has reached a limit: 90% of its 5-hour quota, or of its 7-day quota 95% when the 7 days begin, rising evenly to 100% at their reset. You can [set other limits](#settings-of-an-account) for each account.
+- A query shows 99% of a quota. The queries report whole percentages, so nothing may be left of it, whatever the limit.
 - At the rate your sessions use it, the account would reach one of these limits within 5 minutes.
 - Its sign-in has expired.
 - Another account is better to use by a clear margin, as described below, and the last switch was at least 15 minutes ago.

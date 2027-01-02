@@ -165,7 +165,8 @@ func TestLimitThatWasNotSet(t *testing.T) {
 		"as the 7 days begin":          {unset(sevenDayResetsIn(10080, make("a", 0, 95))), "b"},
 		"half way below the limit":     {unset(sevenDayResetsIn(5040, make("a", 0, 96))), ""},
 		"half way above the limit":     {unset(sevenDayResetsIn(5040, make("a", 0, 98))), "b"},
-		"an hour before the reset":     {unset(sevenDayResetsIn(60, make("a", 0, 99))), ""},
+		"an hour before the reset":     {unset(sevenDayResetsIn(60, make("a", 0, 98))), ""},
+		"at the last point":            {unset(sevenDayResetsIn(60, make("a", 0, 99))), "b"},
 		"a limit that was set":         {sevenDayResetsIn(60, make("a", 0, 96)), "b"},
 		"the 5 hours before the reset": {unset(fiveHourResetsIn(1, make("a", 90, 0))), "b"},
 	} {
@@ -173,6 +174,34 @@ func TestLimitThatWasNotSet(t *testing.T) {
 		target, reason := decide(situation{
 			accounts: []account.Account{test.inUse, make("b", 0, 0)}, active: "a", group: account.DefaultGroup, pinned: true, now: start,
 		})
+		if target.Name != test.want || test.want != "" && reason != "quota nearly used up" {
+			t.Errorf("%s: got %q (%s), want %q", name, target.Name, reason, test.want)
+		}
+	}
+}
+
+// TestLastPointIsNotReliedOn checks that an account which may use all of a
+// quota is left when a reading shows 99% of it, also while the sessions use
+// nothing, and does not follow then: a reading shows whole points, so that
+// the last one may be used already.
+func TestLastPointIsNotReliedOn(t *testing.T) {
+	all := func(a account.Account) account.Account {
+		a.Settings.FiveHourLimit, a.Settings.SevenDayLimit = 100, 100
+		return a
+	}
+	make := signedInAccount
+	for name, test := range map[string]struct {
+		accounts []account.Account
+		want     string
+	}{
+		"98% of the 7 days":  {[]account.Account{all(make("a", 0, 98)), make("b", 0, 0)}, ""},
+		"99% of the 7 days":  {[]account.Account{all(make("a", 0, 99)), make("b", 0, 0)}, "b"},
+		"98% of the 5 hours": {[]account.Account{all(make("a", 98, 0)), make("b", 0, 0)}, ""},
+		"99% of the 5 hours": {[]account.Account{all(make("a", 99, 0)), make("b", 0, 0)}, "b"},
+		"no target at 99%":   {[]account.Account{make("a", 90, 0), all(make("b", 0, 99))}, ""},
+	} {
+		// The account is pinned, so that it is not left for balance.
+		target, reason := decide(situation{accounts: test.accounts, active: "a", group: account.DefaultGroup, pinned: true, now: start})
 		if target.Name != test.want || test.want != "" && reason != "quota nearly used up" {
 			t.Errorf("%s: got %q (%s), want %q", name, target.Name, reason, test.want)
 		}
