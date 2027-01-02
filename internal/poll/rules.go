@@ -15,7 +15,7 @@ const (
 	forever   = time.Duration(math.MaxInt64)
 
 	// leaveWithin is how long before a limit the account in use is left.
-	leaveWithin = 6 * time.Minute
+	leaveWithin = 5 * time.Minute
 	// The account that follows lasts lastsEnough, or else lastsLonger times as
 	// long as the one that is left.
 	lastsEnough = 15 * time.Minute
@@ -32,12 +32,8 @@ const (
 	sevenDayStep, fiveHourStep = 20.0, 40.0
 	restBetween                = 15 * time.Minute
 	// aDaySooner is how many points of the 7 days a reset that is a day sooner
-	// is worth: one sevenDayStep, so a day is what makes a change worth while.
-	aDaySooner = 20.0
-	// busyShare is how many days' even share of the use of the last week a reset
-	// that is a day sooner is worth, where that is more than aDaySooner: the more
-	// of the quota is used, the more the time to the reset decides.
-	busyShare = 3.0
+	// is worth.
+	aDaySooner = 30.0
 	// leastRoom is how many points of its 7 days must count of an account for it
 	// to be taken up for their balance.
 	leastRoom = 10.0
@@ -92,9 +88,6 @@ type use struct {
 	steady float64
 	// ratio is how many points of the 7 days a point of the 5 hours costs.
 	ratio float64
-	// fair is what one account gets of the 7 days when the use of the last week
-	// is shared evenly, and at most all of them in a week.
-	fair float64
 	// lately is how many points of the 7 days of each account, by its ID, were
 	// used in the last 7 days, whoever used them.
 	lately map[int64]float64
@@ -123,13 +116,10 @@ func byAccount(readings []account.Reading) [][]account.Reading {
 }
 
 // measure reads the use from the readings of each account, which are in the
-// order they were taken. The use of the last week is that of the sessions on
-// whatever account they had, since they were first watched, and members is the
-// number of accounts that share it.
-func measure(readings [][]account.Reading, members int, now time.Time) use {
+// order they were taken.
+func measure(readings [][]account.Reading, now time.Time) use {
 	u := use{lately: make(map[int64]float64, len(readings))}
-	var fiveHour, sevenDay, shared, lastHour float64
-	first := now
+	var fiveHour, sevenDay, lastHour float64
 	// A reading counts for a span of time when it was not taken before these.
 	weekAgo, rateFrom, steadyFrom := now.Add(-sevenDays), now.Add(-rateWindow), now.Add(-steadyWindow)
 	for _, taken := range readings {
@@ -139,9 +129,6 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 			if at.After(now) {
 				// The clock was set back.
 				break
-			}
-			if q.InUse && at.Before(first) {
-				first = at
 			}
 			if i == 0 {
 				usedLately = shown(q, now)
@@ -154,11 +141,6 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 				usedLately += seven
 			}
 			gap := time.Duration(q.TakenAt-p.TakenAt) * time.Second
-			// Between two readings that are far apart, others may have used the
-			// account, unless the sessions had it at both.
-			if (p.InUse && q.InUse || (p.InUse || q.InUse) && gap <= longestGap) && !at.Before(weekAgo) {
-				shared += seven
-			}
 			if !q.InUse || gap <= 0 || gap > longestGap {
 				continue
 			}
@@ -181,10 +163,6 @@ func measure(readings [][]account.Reading, members int, now time.Time) use {
 	}
 	u.sevenDay = u.fiveHour * u.ratio
 	u.steady = lastHour / steadyWindow.Minutes()
-	if members > 0 {
-		span := min(max(now.Sub(first), 24*time.Hour), sevenDays)
-		u.fair = min(shared/span.Minutes()/float64(members), 100/sevenDays.Minutes())
-	}
 	return u
 }
 
@@ -373,8 +351,7 @@ func turn(a account.Account, u use, inUse bool, now time.Time) float64 {
 	if !inUse {
 		room = min(room, mostSevenDay*seven.left.Minutes())
 	}
-	sooner := max(aDaySooner/(24*60), busyShare*u.fair)
-	return room - sooner*seven.left.Minutes() - lately
+	return room - aDaySooner/(24*60)*seven.left.Minutes() - lately
 }
 
 // lacking is the quota of the 5 hours that the account would lack within
@@ -407,17 +384,6 @@ func automatic(pool []account.Account) []account.Account {
 		return chosen
 	}
 	return kinds[account.SwitchingReserve]
-}
-
-// members are the accounts of group that share its use.
-func members(accounts []account.Account, group string, now time.Time) []account.Account {
-	var pool []account.Account
-	for _, a := range accounts {
-		if eligible(a, group, now) {
-			pool = append(pool, a)
-		}
-	}
-	return automatic(pool)
 }
 
 // candidates are the accounts of group that baton may put in use: those with

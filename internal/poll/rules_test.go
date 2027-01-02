@@ -51,7 +51,6 @@ func TestDecide(t *testing.T) {
 	// A rate of 1 uses a point of the 5 hours a minute and 0.3 of the 7 days.
 	rate := func(perMinute float64) use { return use{fiveHour: perMinute, sevenDay: 0.3 * perMinute} }
 	hour := func(perMinute float64) use { return use{steady: perMinute} }
-	week := func(fair float64) use { return use{fair: fair} }
 	// past is the use with that many points used of the 7 days of the first and
 	// of the second account in the last 7 days.
 	past := func(first, second float64) use { return use{lately: map[int64]float64{1: first, 2: second}} }
@@ -69,7 +68,7 @@ func TestDecide(t *testing.T) {
 	}{
 		"runs out within minutes":       {[]account.Account{make("a", 85, 0), make("b", 10, 0)}, "a", false, justNow, rate(1), "b", "quota would run out within minutes"},
 		"pinned and running out":        {[]account.Account{make("a", 85, 0), make("b", 10, 0)}, "a", true, justNow, rate(1), "b", "quota would run out within minutes"},
-		"lasts seven minutes":           {[]account.Account{make("a", 83, 0), make("b", 10, 0)}, "a", false, justNow, rate(1), "", ""},
+		"lasts six minutes":             {[]account.Account{make("a", 84, 0), make("b", 10, 0)}, "a", false, justNow, rate(1), "", ""},
 		"resets before it runs out":     {[]account.Account{fiveHourResetsIn(4, make("a", 85, 0)), make("b", 10, 0)}, "a", false, justNow, rate(1), "", ""},
 		"the 7 days run out":            {[]account.Account{make("a", 0, 94), make("b", 0, 10)}, "a", false, justNow, rate(1), "b", "quota would run out within minutes"},
 		"a successor that lasts longer": {[]account.Account{make("a", 50, 0), make("b", 20, 0)}, "a", false, justNow, rate(10), "b", "quota would run out within minutes"},
@@ -101,19 +100,17 @@ func TestDecide(t *testing.T) {
 		"a target that would not last":   {[]account.Account{make("a", 10, 50), make("b", 84, 10)}, "a", false, 0, use{}, "", ""},
 		"use before a reset counts":      {[]account.Account{make("a", 0, 30), make("b", 0, 10)}, "a", false, 0, past(30, 80), "", ""},
 		"at least what the window shows": {[]account.Account{make("a", 0, 50), make("b", 0, 41)}, "a", false, 0, past(50, 0), "", ""},
-		"a day sooner in a quiet week":   {[]account.Account{make("a", 0, 20), sevenDayResetsIn(4560, make("b", 0, 23))}, "a", false, 0, week(0.002), "", ""},
-		"a day sooner in a busy week":    {[]account.Account{make("a", 0, 20), sevenDayResetsIn(4560, make("b", 0, 26))}, "a", false, 0, week(0.008), "b", "balance of the 7 days"},
-		"but not with much more use":     {[]account.Account{make("a", 0, 20), sevenDayResetsIn(4560, make("b", 0, 29))}, "a", false, 0, week(0.008), "", ""},
-		"lapsing quota in a busy week":   {[]account.Account{sevenDayResetsIn(9540, make("a", 0, 9)), sevenDayResetsIn(240, make("b", 0, 48))}, "a", false, 0, week(0.008), "b", "balance of the 7 days"},
-		"and in a quiet week":            {[]account.Account{sevenDayResetsIn(9540, make("a", 0, 9)), sevenDayResetsIn(240, make("b", 0, 48))}, "a", false, 0, week(0.002), "b", "balance of the 7 days"},
-		"quota that lapses too soon":     {[]account.Account{sevenDayResetsIn(9540, make("a", 0, 9)), sevenDayResetsIn(10, make("b", 0, 48))}, "a", false, 0, week(0.008), "", ""},
-		"room that does not count":       {[]account.Account{make("a", 0, 5), sevenDayResetsIn(120, make("b", 0, 20))}, "a", false, 0, use{}, "", ""},
+		"a day sooner":                   {[]account.Account{make("a", 0, 20), sevenDayResetsIn(4560, make("b", 0, 23))}, "a", false, 0, use{}, "b", "balance of the 7 days"},
+		"but not with much more use":     {[]account.Account{make("a", 0, 20), sevenDayResetsIn(4560, make("b", 0, 26))}, "a", false, 0, use{}, "", ""},
+		"lapsing quota":                  {[]account.Account{sevenDayResetsIn(9540, make("a", 0, 9)), sevenDayResetsIn(240, make("b", 0, 48))}, "a", false, 0, use{}, "b", "balance of the 7 days"},
+		"quota that lapses too soon":     {[]account.Account{sevenDayResetsIn(9540, make("a", 0, 9)), sevenDayResetsIn(10, make("b", 0, 48))}, "a", false, 0, use{}, "", ""},
+		"room that does not count":       {[]account.Account{make("a", 0, 5), sevenDayResetsIn(120, make("b", 0, 50))}, "a", false, 0, use{}, "", ""},
 		"its own quota lapses first":     {[]account.Account{sevenDayResetsIn(60, make("a", 0, 40)), make("b", 0, 0)}, "a", false, 0, use{}, "", ""},
-		"a few points are not taken up":  {[]account.Account{sevenDayResetsIn(8640, make("a", 0, 50)), sevenDayResetsIn(300, make("b", 0, 86))}, "a", false, 0, week(80.0 / 10080), "", ""},
-		"but ten points are":             {[]account.Account{sevenDayResetsIn(8640, make("a", 0, 50)), sevenDayResetsIn(300, make("b", 0, 85))}, "a", false, 0, week(80.0 / 10080), "b", "balance of the 7 days"},
-		"nor is a third one meanwhile":   {[]account.Account{sevenDayResetsIn(8640, make("a", 0, 50)), sevenDayResetsIn(300, make("b", 0, 88)), sevenDayResetsIn(8640, make("c", 0, 30))}, "a", false, 0, week(0.008), "", ""},
+		"a few points are not taken up":  {[]account.Account{sevenDayResetsIn(8640, make("a", 0, 50)), sevenDayResetsIn(300, make("b", 0, 86))}, "a", false, 0, use{}, "", ""},
+		"but ten points are":             {[]account.Account{sevenDayResetsIn(8640, make("a", 0, 50)), sevenDayResetsIn(300, make("b", 0, 85))}, "a", false, 0, use{}, "b", "balance of the 7 days"},
+		"nor is a third one meanwhile":   {[]account.Account{sevenDayResetsIn(8640, make("a", 0, 50)), sevenDayResetsIn(300, make("b", 0, 88)), sevenDayResetsIn(8640, make("c", 0, 30))}, "a", false, 0, use{}, "", ""},
 		"few points relieve the 5 hours": {[]account.Account{fiveHourResetsIn(180, make("a", 72, 50)), sevenDayResetsIn(300, make("b", 0, 88))}, "a", false, 0, hour(0.5), "b", "balance of the 5 hours"},
-		"unless its turn is further off": {[]account.Account{fiveHourResetsIn(180, make("a", 72, 45)), sevenDayResetsIn(300, make("b", 0, 88))}, "a", false, 0, hour(0.5), "", ""},
+		"unless its turn is further off": {[]account.Account{fiveHourResetsIn(180, make("a", 72, 25)), sevenDayResetsIn(300, make("b", 0, 88))}, "a", false, 0, hour(0.5), "", ""},
 		"5 hours would not last":         {[]account.Account{fiveHourResetsIn(180, make("a", 72, 10)), fiveHourResetsIn(120, make("b", 0, 10))}, "a", false, 0, hour(0.5), "b", "balance of the 5 hours"},
 		"5 hours nearly last":            {[]account.Account{fiveHourResetsIn(180, make("a", 68, 10)), fiveHourResetsIn(120, make("b", 0, 10))}, "a", false, 0, hour(0.5), "", ""},
 		"a lack that is hours away":      {[]account.Account{fiveHourResetsIn(300, make("a", 50, 10)), fiveHourResetsIn(120, make("b", 0, 10))}, "a", false, 0, hour(0.5), "", ""},
@@ -171,9 +168,8 @@ func TestQuotaAboutToLapseIsUsed(t *testing.T) {
 		a := signedInAccount(seen.name, seen.five, seen.seven)
 		accounts = append(accounts, sevenDayResetsIn(seen.sevenLeft, fiveHourResetsIn(seen.fiveLeft, a)))
 	}
-	// The sessions used 200 points of the 7 days in the last week, less than a
-	// quarter of what the accounts have, and 10 points of the 5 hours an hour.
-	quiet := use{steady: 10.0 / 60, fair: 200.0 / (7 * 1440) / 9}
+	// The sessions use 10 points of the 5 hours an hour.
+	quiet := use{steady: 10.0 / 60}
 	for active, reason := range map[string]string{"h": "balance of the 7 days", "": "no active account"} {
 		target, why := decide(situation{accounts: accounts, active: active, group: account.DefaultGroup, use: quiet, now: start})
 		if target.Name != "d" || why != reason {
@@ -361,15 +357,15 @@ func TestUsualRatio(t *testing.T) {
 			FiveHourUsed: &shown[1], FiveHourResetsAt: &fiveReset, SevenDayUsed: &shown[2], SevenDayResetsAt: &sevenReset,
 		}
 	}
-	assumed := measure([][]account.Reading{readings[:3]}, 1, at(21)).ratio
-	measured := measure([][]account.Reading{readings}, 1, at(295)).ratio
+	assumed := measure([][]account.Reading{readings[:3]}, at(21)).ratio
+	measured := measure([][]account.Reading{readings}, at(295)).ratio
 	if math.Abs(assumed-measured) > measured/10 {
 		t.Errorf("a point of the 5 hours is assumed to cost %.3f points of the 7 days, and the readings show %.3f", assumed, measured)
 	}
 }
 
-// TestMeasure checks what the readings say about the rate of the sessions,
-// about the share of one account, and about what was used of each account.
+// TestMeasure checks what the readings say about the rate of the sessions and
+// about what was used of each account.
 func TestMeasure(t *testing.T) {
 	fiveReset, sevenReset := start.Unix()+3*3600, start.Unix()+3*86400
 	reading := func(id, minutesAgo int64, inUse bool, five, seven float64) account.Reading {
@@ -378,7 +374,6 @@ func TestMeasure(t *testing.T) {
 			FiveHourUsed: &five, FiveHourResetsAt: &fiveReset, SevenDayUsed: &seven, SevenDayResetsAt: &sevenReset,
 		}
 	}
-	const members = 2
 	close := func(got, want float64) bool { return math.Abs(got-want) < 1e-9 }
 	// usedLately reports whether that many points of the 7 days of the accounts
 	// 1, 2 and so on count as used in the last 7 days.
@@ -402,8 +397,8 @@ func TestMeasure(t *testing.T) {
 		// Use of the sessions on an account that shares none now.
 		reading(3, 12, false, 0, 0), reading(3, 6, true, 0, 5),
 	}
-	got := measure(byAccount(readings), members, start)
-	if !close(got.fiveHour, 0.5) || !close(got.sevenDay, 0.5*usualRatio) || !close(got.steady, 15.0/60) || !close(got.fair, 11.0/1440/2) {
+	got := measure(byAccount(readings), start)
+	if !close(got.fiveHour, 0.5) || !close(got.sevenDay, 0.5*usualRatio) || !close(got.steady, 15.0/60) {
 		t.Errorf("use = %+v", got)
 	}
 	// What was used of an account counts for it, whoever used it, with what its
@@ -416,34 +411,26 @@ func TestMeasure(t *testing.T) {
 	more := append([]account.Reading{reading(1, 50, true, 0, 0), reading(1, 45, true, 40, 4)}, readings[2:4]...)
 	more[0].FiveHourResetsAt, more[1].FiveHourResetsAt = new(fiveReset-18000), new(fiveReset-18000)
 	more[0].SevenDayResetsAt, more[1].SevenDayResetsAt = new(sevenReset-604800), new(sevenReset-604800)
-	if got := measure(byAccount(more), members, start); !close(got.sevenDay, 0.5*5/43) {
+	if got := measure(byAccount(more), start); !close(got.sevenDay, 0.5*5/43) {
 		t.Errorf("after 43 points of the 5 hours the 7 days are used at %v", got.sevenDay)
 	}
 
-	// Use from more than a week ago does not count, and a week is the longest
-	// span.
+	// Use from more than a week ago does not count.
 	old := []account.Reading{reading(1, 9*1440, true, 0, 90), reading(1, 8*1440, true, 0, 95), reading(1, 1440, true, 0, 7), reading(1, 1430, true, 0, 9)}
 	old[0].SevenDayResetsAt, old[1].SevenDayResetsAt = new(sevenReset-604800), new(sevenReset-604800)
-	if got := measure(byAccount(old), members, start); !close(got.fair, 9.0/10080/2) || !usedLately(got, 9) {
-		t.Errorf("fair = %v, used lately = %v", got.fair, got.lately)
-	}
-
-	// The span begins when the sessions were first watched, not with the first
-	// reading of an account they did not use.
-	late := []account.Reading{reading(1, 2880, true, 0, 0), reading(1, 2870, true, 0, 6), reading(3, 6*1440, false, 0, 0), reading(3, 5*1440, false, 0, 0)}
-	if got := measure(byAccount(late), members, start); !close(got.fair, 6.0/2880/2) {
-		t.Errorf("fair after two days = %v", got.fair)
+	if got := measure(byAccount(old), start); !usedLately(got, 9) {
+		t.Errorf("used lately after more than a week = %v", got.lately)
 	}
 
 	// Two readings with a failed query between them still give a rate.
 	apart := []account.Reading{reading(1, 14, true, 0, 0), reading(1, 0, true, 7, 0)}
-	if got := measure(byAccount(apart), members, start); !close(got.fiveHour, 0.5) {
+	if got := measure(byAccount(apart), start); !close(got.fiveHour, 0.5) {
 		t.Errorf("rate from readings 14 minutes apart = %v", got.fiveHour)
 	}
 
 	// Quota that the service gives back within a window is no use.
 	back := []account.Reading{reading(1, 15, true, 10, 5), reading(1, 10, true, 14, 6), reading(1, 5, true, 6, 2), reading(1, 0, true, 8, 3)}
-	if got := measure(byAccount(back), members, start); !close(got.fiveHour, 0.8) || !close(got.steady, 6.0/60) || !close(got.fair, 2.0/1440/2) {
+	if got := measure(byAccount(back), start); !close(got.fiveHour, 0.8) || !close(got.steady, 6.0/60) {
 		t.Errorf("use while quota was given back = %+v", got)
 	}
 
@@ -452,38 +439,32 @@ func TestMeasure(t *testing.T) {
 	anew := []account.Reading{reading(1, 10, true, 80, 60), reading(1, 5, true, 3, 1), reading(1, 0, true, 9, 4)}
 	anew[1].FiveHourResetsAt, anew[1].SevenDayResetsAt = new(fiveReset+18000), new(sevenReset+604800)
 	anew[2].FiveHourResetsAt, anew[2].SevenDayResetsAt = new(fiveReset+36000), new(sevenReset+1209600)
-	if got := measure(byAccount(anew), members, start); !close(got.fiveHour, 1.8) || !close(got.steady, 12.0/60) || !close(got.fair, 5.0/1440/2) || !usedLately(got, 65) {
+	if got := measure(byAccount(anew), start); !close(got.fiveHour, 1.8) || !close(got.steady, 12.0/60) || !usedLately(got, 65) {
 		t.Errorf("use while the windows began anew = %+v", got)
 	}
 
-	// What an account used while the sessions were not on it for days is not
-	// their use when they come to it, whether its window began anew or not. It
-	// is use of the account. Of what its first reading shows of a window that
-	// began 11 days ago, 6 days before the reading, the part of 2 days counts.
+	// What was used of an account while the sessions were not on it is use of
+	// the account, whether its window began anew or not. Of what its first
+	// reading shows of a window that began 11 days ago, 6 days before the
+	// reading, the part of 2 days counts.
 	away := []account.Reading{reading(1, 5*1440, false, 0, 80), reading(1, 0, true, 3, 50), reading(2, 3*1440, false, 0, 10), reading(2, 0, true, 0, 40)}
 	away[0].SevenDayResetsAt = new(sevenReset - 604800)
-	if got := measure(byAccount(away), members, start); got.fair != 0 || !usedLately(got, 80.0/3+50, 40) {
-		t.Errorf("fair after days on other accounts = %v, used lately = %v", got.fair, got.lately)
+	if got := measure(byAccount(away), start); !usedLately(got, 80.0/3+50, 40) {
+		t.Errorf("used lately after days on other accounts = %v", got.lately)
 	}
 
 	// A first reading that does not tell the 7 days counts for nothing.
 	untold := []account.Reading{reading(1, 10, true, 0, 30), reading(1, 0, true, 0, 32)}
 	untold[0].SevenDayResetsAt = nil
-	if got := measure(byAccount(untold), members, start); !usedLately(got, 0) {
+	if got := measure(byAccount(untold), start); !usedLately(got, 0) {
 		t.Errorf("used lately after a reading without the reset = %v", got.lately)
-	}
-
-	// One account does not get more than all of its 7 days in a week.
-	alone := []account.Reading{reading(1, 1440, true, 0, 0), reading(1, 1430, true, 0, 50)}
-	if got := measure(byAccount(alone), 1, start); !close(got.fair, 100.0/10080) {
-		t.Errorf("fair of an account that was used alone = %v", got.fair)
 	}
 
 	// Two readings a few seconds apart do not make a rate of many points a
 	// minute, and a reading from after now says nothing.
 	near := []account.Reading{reading(1, 10, true, 43, 0), reading(1, 10, true, 44, 0), reading(1, -5, true, 80, 0)}
 	near[1].TakenAt += 6
-	if got := measure(byAccount(near), members, start); !close(got.fiveHour, 1) {
+	if got := measure(byAccount(near), start); !close(got.fiveHour, 1) {
 		t.Errorf("rate from readings 6 seconds apart = %v", got.fiveHour)
 	}
 }

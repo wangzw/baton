@@ -175,7 +175,7 @@ func (w *world) passTime(now time.Time) {
 		}
 		latest[i] = taken[from:]
 	}
-	u := measure(latest, 0, now)
+	u := measure(latest, now)
 	w.use.fiveHour, w.use.sevenDay, w.use.steady = u.fiveHour, u.fiveHour*w.use.ratio, u.steady
 }
 
@@ -310,7 +310,7 @@ func (w *world) run(demand []float64, from int) outcome {
 			}
 		}
 		if fresh {
-			w.use = measure(w.readings, len(members(w.accounts, w.group, now)), now)
+			w.use = measure(w.readings, now)
 		}
 		target, reason := decide(situation{
 			accounts: w.accounts, active: w.accounts[w.active].Dir, group: w.group, pinned: w.pinned,
@@ -401,7 +401,7 @@ func TestWeeksOfUse(t *testing.T) {
 		apart   float64
 		atLeast float64
 	}{
-		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 32, 0},
+		"two accounts with quota to spare":  {2, 0.6, 0, 14, []uint64{1, 2}, 1, 2, 0, 38, 0},
 		"five accounts with quota to spare": {5, 0.6, 0, 21, []uint64{1, 24, 30}, 6, 4, 0, 32, 0},
 		"more use than three accounts have": {3, 1.8, 0, 14, []uint64{1, 2}, 3, 6, 400, 10, 90},
 		"5 hours too few for two accounts":  {2, 0, 1.4, 21, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 8, 7, 8.5, 25, 0},

@@ -215,7 +215,7 @@ func (p *Poller) paces(ctx context.Context, accounts []account.Account) (string,
 	for _, of := range split {
 		taken[of[0].AccountID] = of
 	}
-	u := measure(split, len(members(accounts, group, now)), now)
+	u := measure(split, now)
 	return active, schedule(accounts, taken, active, group, u, now), nil
 }
 

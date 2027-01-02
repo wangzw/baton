@@ -265,14 +265,14 @@ func (p *Poller) arrive(ctx context.Context, s *state) (*state, error) {
 	return arrived, p.SignIns.Write(ctx, p.place(arrived.Active), nil)
 }
 
-// measure reads from the stored readings how the accounts of group were used.
-func (p *Poller) measure(ctx context.Context, accounts []account.Account, group string) (use, error) {
+// measure reads from the stored readings how the accounts were used.
+func (p *Poller) measure(ctx context.Context) (use, error) {
 	now := p.Clock.Now()
 	readings, err := p.Store.Readings(ctx, now.Add(-sevenDays))
 	if err != nil {
 		return use{}, err
 	}
-	return measure(byAccount(readings), len(members(accounts, group, now)), now), nil
+	return measure(byAccount(readings), now), nil
 }
 
 // Rotate changes the account in use when the stored quota asks for it.
@@ -282,7 +282,7 @@ func (p *Poller) Rotate(ctx context.Context) error {
 			return "", false, nil
 		}
 		group := s.group(accounts)
-		u, err := p.measure(ctx, accounts, group)
+		u, err := p.measure(ctx)
 		if err != nil {
 			return "", false, err
 		}
@@ -307,7 +307,7 @@ func (p *Poller) Switch(ctx context.Context, a *account.Account) error {
 		}
 		if a == nil {
 			group := s.group(accounts)
-			u, err := p.measure(ctx, accounts, group)
+			u, err := p.measure(ctx)
 			if err != nil {
 				return "", false, err
 			}
@@ -426,7 +426,7 @@ func (p *Poller) enable(ctx context.Context, named *string) error {
 	if groupErr != nil {
 		return groupErr
 	}
-	u, measureErr := p.measure(ctx, accounts, group)
+	u, measureErr := p.measure(ctx)
 	if measureErr != nil {
 		return measureErr
 	}
@@ -473,7 +473,7 @@ func (p *Poller) move(ctx context.Context, from account.Account, to string) erro
 		return err
 	}
 	if to == "" {
-		u, err := p.measure(ctx, accounts, from.Settings.Group)
+		u, err := p.measure(ctx)
 		if err != nil {
 			return err
 		}
